@@ -1,4 +1,6 @@
 """Offline tests for the parsing code. Run: python -m unittest discover -s tests -v"""
+import contextlib
+import io
 import unittest
 from datetime import date, datetime, timezone
 
@@ -6,7 +8,10 @@ import json
 import tempfile
 from pathlib import Path
 
+from scraper import merge
+from scraper.common import write_csv
 from scraper.delivery import (
+    FIELDS,
     MESSAGE_NOT_PARSED,
     OK,
     OUT_OF_REGION,
@@ -20,10 +25,15 @@ from scraper.delivery import (
     normalize_product,
     normalize_zip,
     parse_delivery_message,
+    parse_shard,
+    plan_shards,
     read_list_file,
+    shard_progress_name,
+    shard_zips,
     split_list,
     visible_delivery_text,
 )
+from scraper.delivery import main as delivery_main
 from scraper.jsliteral import find_js_objects, parse_js_object
 from scraper.stores import parse_store_page, store_paths_from_sitemap
 
@@ -193,6 +203,101 @@ class BatchTests(unittest.TestCase):
             history.write({"scraped_at_local": "2026-12-04T00:01:00-06:00", "zip_code": "75201"})
             history.close()
             self.assertEqual(sorted(f.name for f in Path(d).iterdir()), ["2026-12-03.csv", "2026-12-04.csv"])
+
+
+class ShardTests(unittest.TestCase):
+    ZIPS = [str(z) for z in range(10000, 10669)]  # 669 ZIP codes, like input/zipcodes.csv
+
+    def test_blocks_cover_the_list_once_in_order(self):
+        blocks = [shard_zips(self.ZIPS, k, 4) for k in range(1, 5)]
+        self.assertEqual([len(b) for b in blocks], [167, 167, 167, 168])
+        self.assertEqual(sum(blocks, []), self.ZIPS)
+
+    def test_more_jobs_than_zips(self):
+        blocks = [shard_zips(["75201", "30318"], k, 4) for k in range(1, 5)]
+        self.assertEqual(sum(blocks, []), ["75201", "30318"])
+
+    def test_parse_shard(self):
+        self.assertEqual(parse_shard("2/4"), (2, 4))
+        for bad in ("0/4", "5/4", "x", ""):
+            with self.assertRaises(ValueError):
+                parse_shard(bad)
+
+    def test_plan_starts_only_unfinished_jobs(self):
+        products = [normalize_product("A1")]
+        zips = ["75201", "30318", "10001"]
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            self.assertEqual(plan_shards(products, zips, 6, batch=True, progress_dir=d), (3, [1, 2, 3]))
+            for k in (1, 2, 3):  # jobs 1 and 3 finished their block, job 2 did not
+                job = Job(tuple(products), tuple(shard_zips(zips, k, 3)))
+                Progress.load(d / shard_progress_name(k, 3), job).advance(0 if k == 2 else job.total)
+            self.assertEqual(plan_shards(products, zips, 3, batch=True, progress_dir=d), (3, [2]))
+            self.assertEqual(plan_shards(products, zips, 3, batch=False, progress_dir=d), (3, [1, 2, 3]))
+            self.assertEqual(plan_shards(products, zips, 2, batch=True, progress_dir=d), (2, [1, 2]))  # new split
+
+    def test_plan_shards_output(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = delivery_main(["--products", "A1", "--zips", "75201,30318", "--plan-shards", "4"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue().splitlines(), ["count=2", "shards=[1, 2]", "batch=false"])
+
+
+class MergeTests(unittest.TestCase):
+    @staticmethod
+    def row(zip_code, sku, minute):
+        return {
+            "scraped_at_utc": f"2026-12-03T18:{minute:02d}:00+00:00",
+            "scraped_at_local": f"2026-12-03T12:{minute:02d}:00-06:00",
+            "zip_code": zip_code, "sku": sku, "product_url": f"https://www.ashleyfurniture.com/p/-/{sku}.html",
+            "result": OK, "total_delivery_days": "7",
+        }
+
+    @staticmethod
+    def argv(d: Path, shards: str, expected: str = ""):
+        return ["--parts", str(d / "parts"), "--shards", shards, "--expected", expected,
+                "--latest", str(d / "data" / "latest_run.csv"), "--history-dir", str(d / "data" / "history"),
+                "--progress-dir", str(d / "data" / "progress"), "--old-progress-file", str(d / "data" / "progress.json")]
+
+    def test_combines_parts_in_order_once(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            parts, data = d / "parts", d / "data"
+            write_csv(parts / "shard-1" / "latest_run.csv", FIELDS, [self.row("01581", "A1", 1), self.row("01581", "B2", 2)])
+            (parts / "shard-1" / "progress.json").write_text(json.dumps({"next_index": 2, "total": 2}))
+            write_csv(parts / "shard-3" / "latest_run.csv", FIELDS, [self.row("99701", "A1", 3)])
+            # job 2 died before saving anything
+            (data / "progress").mkdir(parents=True)
+            (data / "progress" / "shard-1-of-2.json").write_text("{}")  # last run was split in 2
+            (data / "progress.json").write_text("{}")  # from before parallel jobs
+
+            self.assertEqual(merge.main(self.argv(d, "3", "[1, 2, 3]")), 0)
+            self.assertEqual(merge.main(self.argv(d, "3", "[1, 2, 3]")), 0)  # a re-run adds nothing twice
+
+            latest = merge.read_rows(data / "latest_run.csv")
+            self.assertEqual([(r["zip_code"], r["sku"]) for r in latest],
+                             [("01581", "A1"), ("01581", "B2"), ("99701", "A1")])
+            self.assertEqual(len(merge.read_rows(data / "history" / "2026-12-03.csv")), 3)
+            self.assertEqual([f.name for f in (data / "progress").iterdir()], ["shard-1-of-3.json"])
+            self.assertFalse((data / "progress.json").exists())
+
+    def test_one_off_run_leaves_progress_alone(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            write_csv(d / "parts" / "shard-1" / "latest_run.csv", FIELDS, [self.row("75201", "A1", 1)])
+            (d / "data" / "progress").mkdir(parents=True)
+            (d / "data" / "progress" / "shard-2-of-4.json").write_text("{}")  # an unfinished batch pass
+            self.assertEqual(merge.main(self.argv(d, "1")), 0)
+            self.assertTrue((d / "data" / "progress" / "shard-2-of-4.json").exists())
+
+    def test_nothing_to_combine_keeps_old_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "data").mkdir()
+            (d / "data" / "latest_run.csv").write_text("previous run")
+            self.assertEqual(merge.main(self.argv(d, "2")), 1)
+            self.assertEqual((d / "data" / "latest_run.csv").read_text(), "previous run")
 
 
 class InputTests(unittest.TestCase):

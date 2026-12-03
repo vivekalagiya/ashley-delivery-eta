@@ -15,9 +15,14 @@ run stops cleanly before GitHub's 6-hour job limit and data/delivery/progress.js
 stopped; the next run continues from there. When every product x ZIP pair is done, a "pass" is
 complete and the following run starts a new pass. Runs given --products/--zips do not use progress.
 
+Parallel jobs: --shard K/N makes this run check only the K-th of N contiguous blocks of the ZIP list.
+The GitHub workflow starts N such jobs at once, each on its own machine, and scraper/merge.py combines
+their results. --plan-shards N prints which jobs to start.
+
 Usage:
     python -m scraper.delivery                                   # input/products.csv x input/zipcodes.csv
     python -m scraper.delivery --products "B794B3, 3200538" --zips 75201,30318
+    python -m scraper.delivery --shard 2/4                       # 2nd quarter of the ZIP list
 """
 from __future__ import annotations
 
@@ -156,6 +161,24 @@ def dedupe(items):
     return out
 
 
+def parse_shard(text: str) -> tuple[int, int]:
+    """'2/4' -> (2, 4): this job checks the 2nd of 4 blocks of the ZIP list."""
+    m = re.fullmatch(r"\s*(\d+)\s*/\s*(\d+)\s*", text or "")
+    if not m or not 1 <= int(m.group(1)) <= int(m.group(2)):
+        raise ValueError(f"--shard must look like 2/4 (job 2 of 4), got {text!r}")
+    return int(m.group(1)), int(m.group(2))
+
+
+def shard_zips(zips, k: int, n: int) -> list[str]:
+    """Job k of n (1-based) gets one contiguous block of the ZIP list; the blocks never overlap."""
+    total = len(zips)
+    return list(zips[(k - 1) * total // n : k * total // n])
+
+
+def shard_progress_name(k: int, n: int) -> str:
+    return f"shard-{k}-of-{n}.json"
+
+
 @dataclass(frozen=True)
 class Job:
     """Every product at every ZIP, in a fixed order: all products for the 1st ZIP, then the 2nd ZIP, ..."""
@@ -219,6 +242,36 @@ class Progress:
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, self.path)
+
+    @staticmethod
+    def unfinished(path: Path, job: Job) -> bool:
+        """True if `path` holds a pass over exactly this job that hasn't reached the end yet."""
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        same_inputs = old.get("inputs_fingerprint") == job.fingerprint() and old.get("total") == job.total
+        return same_inputs and 0 <= int(old.get("next_index", 0)) < job.total
+
+
+def plan_shards(products, zips, wanted: int, *, batch: bool, progress_dir: Path) -> tuple[int, list[int]]:
+    """How many parallel jobs to split the ZIP list into, and which of them to start.
+
+    At most one job per ZIP. In batch mode, if some jobs of the current pass haven't finished
+    (time budget or blocked), only those are started, so finished blocks aren't checked again
+    before the whole pass is done.
+    """
+    count = max(1, min(wanted, len(zips)))
+    shards = list(range(1, count + 1))
+    if batch:
+        unfinished = [
+            k for k in shards
+            if Progress.unfinished(progress_dir / shard_progress_name(k, count),
+                                   Job(tuple(products), tuple(shard_zips(zips, k, count))))
+        ]
+        if unfinished:
+            return count, unfinished
+    return count, shards
 
 
 class DailyHistory:
@@ -746,11 +799,37 @@ def run(
 # --------------------------------------------------------------------------- main
 
 
-def summary_markdown(rows: list[dict], job: Job, start: int, outcome: RunOutcome, progress: Progress | None) -> str:
+def result_counts(rows: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["result"]] = counts.get(r["result"], 0) + 1
-    lines = ["## Ashley delivery ETA", ""]
+    return counts
+
+
+def rows_markdown(rows: list[dict], limit: int = 200) -> list[str]:
+    """Result counts, then a table of the first `limit` rows."""
+    counts = result_counts(rows)
+    lines = ["| Result | Count |", "|---|---|"] + [f"| {k} | {v:,} |" for k, v in sorted(counts.items())]
+    shown = rows[:limit]
+    lines += [
+        "",
+        f"First {len(shown)} of {len(rows):,} rows (all rows are in the CSV):" if len(rows) > len(shown) else "",
+        "",
+        "| ZIP | SKU | Product | Result | Message | Total days | Delivery date |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for r in shown:
+        lines.append("| " + " | ".join(md_cell(r.get(k)) for k in (
+            "zip_code", "sku", "product_name", "result", "delivery_message", "total_delivery_days", "delivery_date",
+        )) + " |")
+    return lines
+
+
+def summary_markdown(
+    rows: list[dict], job: Job, start: int, outcome: RunOutcome, progress: Progress | None,
+    title: str = "Ashley delivery ETA",
+) -> str:
+    lines = [f"## {title}", ""]
     if progress:
         pct = 100 * outcome.next_index / job.total
         lines.append(
@@ -763,20 +842,28 @@ def summary_markdown(rows: list[dict], job: Job, start: int, outcome: RunOutcome
         lines.append(f"Stopped early: **{outcome.stop_reason}**. {follow}")
     elif progress:
         lines.append("Pass complete. The next run starts a new pass.")
-    lines += ["", "| Result | Count |", "|---|---|"] + [f"| {k} | {v:,} |" for k, v in sorted(counts.items())]
-    shown = rows[:200]
-    lines += [
-        "",
-        f"First {len(shown)} of {len(rows):,} rows (all rows are in the CSV):" if len(rows) > len(shown) else "",
-        "",
-        "| ZIP | SKU | Product | Result | Message | Total days | Delivery date |",
-        "|---|---|---|---|---|---|---|",
-    ]
-    for r in shown:
-        lines.append("| " + " | ".join(md_cell(r.get(k)) for k in (
-            "zip_code", "sku", "product_name", "result", "delivery_message", "total_delivery_days", "delivery_date",
-        )) + " |")
+    lines += [""] + rows_markdown(rows)
     return "\n".join(lines) + "\n"
+
+
+def load_inputs(args) -> tuple[list[ProductRef], list[str], bool]:
+    """Products and ZIPs from --products/--zips (a one-off run) or from the input files (batch mode)."""
+    adhoc = bool(args.products.strip() or args.zips.strip())
+    raw_products = split_list(args.products) or read_list_file(args.products_file, ("product", "products", "url", "sku"))
+    raw_zips = split_list(args.zips) or read_list_file(args.zips_file, ("zip", "zip_code", "zipcode", "pincode"))
+    products: list[ProductRef] = []
+    for item in dedupe(raw_products):
+        try:
+            products.append(normalize_product(item))
+        except ValueError as exc:
+            log.error("Skipping product: %s", exc)
+    zips: list[str] = []
+    for item in dedupe(raw_zips):
+        try:
+            zips.append(normalize_zip(item))
+        except ValueError as exc:
+            log.error("Skipping ZIP: %s", exc)
+    return dedupe(products), dedupe(zips), adhoc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -795,37 +882,52 @@ def main(argv: list[str] | None = None) -> int:
                         help="stop starting new checks after this long (0 = no limit)")
     parser.add_argument("--debug-dir", default="debug", type=Path, help="screenshots of failed checks")
     parser.add_argument("--headful", action="store_true", help="show the browser window (local debugging)")
+    parser.add_argument("--shard", default="1/1", metavar="K/N",
+                        help="parallel jobs: check only the K-th of N equal blocks of the ZIP list")
+    parser.add_argument("--plan-shards", type=int, metavar="N",
+                        help="print which of up to N parallel jobs to start (GitHub Actions output format) and exit")
+    parser.add_argument("--progress-dir", default="data/delivery/progress", type=Path,
+                        help="where the parallel jobs' progress files are kept (used with --plan-shards)")
     args = parser.parse_args(argv)
     setup_logging()
+    try:
+        shard, shards = parse_shard(args.shard)
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    adhoc = bool(args.products.strip() or args.zips.strip())
-    raw_products = split_list(args.products) or read_list_file(args.products_file, ("product", "products", "url", "sku"))
-    raw_zips = split_list(args.zips) or read_list_file(args.zips_file, ("zip", "zip_code", "zipcode", "pincode"))
-    products: list[ProductRef] = []
-    for item in dedupe(raw_products):
-        try:
-            products.append(normalize_product(item))
-        except ValueError as exc:
-            log.error("Skipping product: %s", exc)
-    zips: list[str] = []
-    for item in dedupe(raw_zips):
-        try:
-            zips.append(normalize_zip(item))
-        except ValueError as exc:
-            log.error("Skipping ZIP: %s", exc)
-    products, zips = dedupe(products), dedupe(zips)
-    if not products or not zips:
-        log.error("Need at least one product and one ZIP code (got %d and %d).", len(products), len(zips))
+    products, all_zips, adhoc = load_inputs(args)
+    if not products or not all_zips:
+        log.error("Need at least one product and one ZIP code (got %d and %d).", len(products), len(all_zips))
         return 2
+
+    if args.plan_shards is not None:
+        count, to_run = plan_shards(products, all_zips, args.plan_shards, batch=not adhoc, progress_dir=args.progress_dir)
+        log.info("%d products x %d ZIPs split into %d parallel job(s); starting job(s) %s",
+                 len(products), len(all_zips), count, to_run)
+        print(f"count={count}")
+        print(f"shards={json.dumps(to_run)}")
+        print(f"batch={'false' if adhoc else 'true'}")
+        return 0
+
+    zips = shard_zips(all_zips, shard, shards)
+    title = "Ashley delivery ETA"
+    if shards > 1:
+        title += f": job {shard} of {shards}" + (f" (ZIPs {zips[0]} to {zips[-1]})" if zips else "")
+    if not zips:
+        log.warning("Job %d of %d has no ZIP codes to check.", shard, shards)
+        CsvAppender(args.latest, FIELDS, overwrite=True).close()
+        append_job_summary(f"## {title}\n\nNo ZIP codes in this job's block.\n")
+        return 0
 
     job = Job(tuple(products), tuple(zips))
     progress = None if adhoc else Progress.load(args.progress_file, job)
     start = progress.next_index if progress else 0
+    where = f" [job {shard}/{shards}: ZIPs {zips[0]} to {zips[-1]}]" if shards > 1 else ""
     if progress:
-        log.info("Pass %s: %d products x %d ZIPs = %d checks; starting at #%d",
-                 progress.data["pass"], len(products), len(zips), job.total, start + 1)
+        log.info("Pass %s: %d products x %d ZIPs = %d checks; starting at #%d%s",
+                 progress.data["pass"], len(products), len(zips), job.total, start + 1, where)
     else:
-        log.info("One-off run: %d products x %d ZIPs = %d checks", len(products), len(zips), job.total)
+        log.info("One-off run: %d products x %d ZIPs = %d checks%s", len(products), len(zips), job.total, where)
 
     rows: list[dict] = []
     latest = CsvAppender(args.latest, FIELDS, overwrite=True)
@@ -850,11 +952,8 @@ def main(argv: list[str] | None = None) -> int:
         latest.close()
         history.close()
 
-    append_job_summary(summary_markdown(rows, job, start, outcome, progress))
-    counts: dict[str, int] = {}
-    for r in rows:
-        counts[r["result"]] = counts.get(r["result"], 0) + 1
-    log.info("Done: %s. %s", counts, outcome.stop_reason or "all checks finished")
+    append_job_summary(summary_markdown(rows, job, start, outcome, progress, title))
+    log.info("Done: %s. %s", result_counts(rows), outcome.stop_reason or "all checks finished")
     if outcome.stop_reason.startswith("site blocked"):
         return 1
     if outcome.stop_reason and not progress:

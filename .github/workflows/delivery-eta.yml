@@ -1,7 +1,7 @@
 name: 2 - Ashley delivery ETA
 
 on:
-  workflow_dispatch: # "Run workflow" button; both boxes optional
+  workflow_dispatch: # "Run workflow" button; no schedule, runs only when started manually
     inputs:
       products:
         description: "Product URLs or SKUs, comma-separated. Leave empty to use input/products.csv"
@@ -11,24 +11,63 @@ on:
         description: "US ZIP codes, comma-separated. Leave empty to use input/zipcodes.csv"
         required: false
         default: ""
-  # No schedule: runs only when started manually.
+      parallel_jobs:
+        description: "Browsers to run at once, each on its own GitHub machine. More = faster, but more load on Ashley's site"
+        type: choice
+        options: ["1", "2", "3", "4", "5", "6"]
+        default: "4"
 
 permissions:
-  contents: write # lets the job commit results back to the repo
+  contents: read # only the final "collect" job writes to the repo
 
 concurrency:
-  group: delivery-eta # one delivery run at a time; a queued run continues where the last stopped
+  group: delivery-eta # one delivery run at a time (all its parallel jobs count as one run)
   cancel-in-progress: false
 
 env:
   REPORT_TIMEZONE: America/Chicago # dates like "within 7 days" are counted in this timezone
-  DELAY_SECONDS: "3" # pause between product pages; keep it polite
-  TIME_BUDGET_MINUTES: "330" # stop starting new checks after 5.5 h (GitHub's job limit is 6 h)
+  DELAY_SECONDS: "3" # pause between product pages in each job; keep it polite
+  TIME_BUDGET_MINUTES: "330" # each job stops starting new checks after 5.5 h (GitHub's job limit is 6 h)
 
 jobs:
+  # 1. Split the ZIP list into blocks, one per parallel job.
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      shards: ${{ steps.plan.outputs.shards }}
+      batch: ${{ steps.plan.outputs.batch }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Split the ZIP list
+        id: plan
+        env:
+          # passed through env, never pasted into the script, so typed input can't inject shell commands
+          PRODUCTS: ${{ inputs.products }}
+          ZIP_CODES: ${{ inputs.zip_codes }}
+          PARALLEL_JOBS: ${{ inputs.parallel_jobs }}
+        run: >
+          python -m scraper.delivery
+          --products "$PRODUCTS" --zips "$ZIP_CODES"
+          --plan-shards "${PARALLEL_JOBS:-1}"
+          | tee -a "$GITHUB_OUTPUT"
+
+  # 2. Check every product at every ZIP of one block; all blocks run at the same time.
   delivery:
+    needs: plan
+    name: delivery (job ${{ matrix.shard }} of ${{ needs.plan.outputs.count }})
     runs-on: ubuntu-latest
     timeout-minutes: 355
+    strategy:
+      fail-fast: false # one job failing doesn't stop the others
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v7
 
@@ -45,25 +84,69 @@ jobs:
       - name: Unit tests
         run: python -m unittest discover -s tests -v
 
-      - name: Check delivery estimates
+      - name: Check delivery estimates for this job's ZIP codes
         env:
-          # passed through env, never pasted into the script, so typed input can't inject shell commands
           PRODUCTS: ${{ inputs.products }}
           ZIP_CODES: ${{ inputs.zip_codes }}
-        run: >
-          python -m scraper.delivery
-          --products "$PRODUCTS" --zips "$ZIP_CODES"
-          --delay "$DELAY_SECONDS" --time-budget-minutes "$TIME_BUDGET_MINUTES"
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ needs.plan.outputs.count }}
+          BATCH: ${{ needs.plan.outputs.batch }}
+        run: |
+          mkdir -p out
+          saved="data/delivery/progress/shard-${SHARD}-of-${SHARDS}.json"
+          if [ "$BATCH" = "true" ] && [ -f "$saved" ]; then cp "$saved" out/progress.json; fi
+          python -m scraper.delivery \
+            --products "$PRODUCTS" --zips "$ZIP_CODES" --shard "$SHARD/$SHARDS" \
+            --latest out/latest_run.csv --progress-file out/progress.json \
+            --history-dir out/history --debug-dir out/debug \
+            --delay "$DELAY_SECONDS" --time-budget-minutes "$TIME_BUDGET_MINUTES"
 
-      # The steps below run even after a failure or timeout, so finished checks are never lost.
-      - name: Upload results and debug screenshots
+      # Runs even after a failure or timeout, so finished checks are never lost.
+      - name: Upload this job's results and debug screenshots
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: delivery-eta-${{ github.run_number }}
+          name: shard-${{ matrix.shard }}
           path: |
-            data/delivery/latest_run.csv
-            debug/
+            out/
+            !out/history/
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
+
+  # 3. Combine every job's results and commit them once.
+  collect:
+    needs: [plan, delivery]
+    if: ${{ always() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write # commits the results back to the repo
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Download every job's results
+        uses: actions/download-artifact@v8
+        continue-on-error: true # a job that died early has nothing to download; the next step reports it
+        with:
+          pattern: shard-*
+          path: parts
+
+      - name: Combine results
+        env:
+          SHARDS: ${{ needs.plan.outputs.count }}
+          EXPECTED: ${{ needs.plan.outputs.shards }}
+        run: python -m scraper.merge --parts parts --shards "$SHARDS" --expected "$EXPECTED"
+
+      - name: Upload combined CSV
+        uses: actions/upload-artifact@v7
+        with:
+          name: delivery-eta-${{ github.run_number }}
+          path: data/delivery/latest_run.csv
           if-no-files-found: warn
 
       - name: Commit results to repo

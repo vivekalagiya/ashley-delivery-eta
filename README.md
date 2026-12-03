@@ -5,7 +5,7 @@ Two GitHub Actions workflows:
 | Workflow | What it does | Output |
 |---|---|---|
 | **1 - Scrape Ashley stores** | Collects every store listed on [stores.ashleyfurniture.com](https://stores.ashleyfurniture.com/locations/) (about 880: US, outlets and international) | `data/stores/ashley_stores.csv` |
-| **2 - Ashley delivery ETA** | For each product (URL or SKU) × each US ZIP code: sets the ZIP on ashleyfurniture.com, opens the product, and records the delivery estimate | `data/delivery/latest_run.csv` (this run), `data/delivery/history/<date>.csv` (every check, one file per day) |
+| **2 - Ashley delivery ETA** | For each product (URL or SKU) × each US ZIP code: sets the ZIP on ashleyfurniture.com, opens the product, and records the delivery estimate. The ZIP list is split across up to 6 parallel jobs | `data/delivery/latest_run.csv` (this run), `data/delivery/history/<date>.csv` (every check, one file per day) |
 
 Both run on GitHub's servers. Your computer is not involved, and the CSVs are committed back into the repo after each run.
 
@@ -52,50 +52,78 @@ Option 1, quick one-off run:
 2. Fill in the two boxes, comma-separated, for example:
    - Products: `B794B3, https://www.ashleyfurniture.com/p/amesley_sofa/3200538.html`
    - ZIP codes: `75201, 30318, 10001`
-3. Click **Run workflow**.
+3. Pick **Parallel jobs** (default 4; see [Faster: parallel jobs](#faster-parallel-jobs)) and click **Run workflow**.
 
 Option 2, a saved list:
 1. Edit `input/products.csv` with one product URL **or** SKU per line.
-2. Edit `input/zipcodes.csv` with one 5-digit US ZIP per line. Use residential ZIPs: PO-box-only ZIPs such as 30301 return `OUT_OF_REGION`, because nothing can be delivered there.
+2. Edit `input/zipcodes.csv` with one 5-digit US ZIP per line. Use residential ZIPs: PO-box-only ZIPs such as 30301 return `OUT_OF_REGION`, because nothing can be delivered there. ZIPs that lost their leading zero in Excel (`8050`) are fixed automatically (`08050`).
 3. Commit and push, then **Run workflow** with both boxes empty.
 
-Every product is checked at every ZIP: about **5–6 seconds per check**, plus about 11 seconds per ZIP to enter it. 10 products × 5 ZIPs = 50 checks ≈ 5 minutes. For big lists, see [Large lists (batch mode)](#large-lists-batch-mode).
+Every product is checked at every ZIP: about **5–6 seconds per check**, plus about 11 seconds per ZIP to enter it. For one browser, 10 products × 5 ZIPs = 50 checks ≈ 5 minutes. Parallel jobs divide that time; see the tables below.
 
 Results:
-- **Summary** tab of the run: result counts and a table of the first 200 checks.
-- `data/delivery/latest_run.csv`: this run only.
+- **Summary** tab of the run: a table per parallel job, then the combined result counts and the first 200 checks.
+- `data/delivery/latest_run.csv`: this run only, all jobs combined, in input order.
 - `data/delivery/history/2026-12-03.csv` etc.: every check, one file per day, so you can track ETAs over time.
-- `data/delivery/progress.json`: how far the current pass over the input files has got.
-- **Artifacts → delivery-eta-N**: this run's CSV plus screenshots of up to 30 problem pages.
+- `data/delivery/progress/shard-K-of-N.json`: how far each parallel job has got through its block of ZIPs.
+- **Artifacts → delivery-eta-N**: this run's combined CSV. **Artifacts → shard-K**: one job's CSV plus screenshots of up to 30 problem pages.
 
-Rows are saved as each check finishes, and the results are committed even if the job fails or times out.
+Rows are saved as each check finishes, and the results are committed even if a job fails or times out.
 
 Neither workflow runs on a schedule. They run only when you click **Run workflow**.
 
 ---
 
+## Faster: parallel jobs
+
+The workflow splits your ZIP list into equal blocks and checks them **at the same time**, each block on its own GitHub machine with its own browser. A final **collect** job combines the results and commits them once.
+
+Choose how many with the **Parallel jobs** box (1–6, default 4). For the current input (5 products × 669 ZIPs = 3,345 checks):
+
+| Parallel jobs | Time | Product pages per minute, all jobs together |
+|---|---|---|
+| 1 | ~7 h (2 runs) | ~11 |
+| 2 | ~3.5 h | ~22 |
+| **4** | **~1 h 50 min** | ~45 |
+| 6 | ~1 h 15 min | ~65 |
+
+Each job keeps the same polite pace (3 s between pages, backs off when blocked). But more jobs means more load on Ashley's site in total, and a higher chance that it starts blocking, which is why the box stops at 6. If you start seeing `BLOCKED`, use fewer jobs.
+
+Parallel jobs don't reduce the total machine time: on a private repo they use about the same GitHub minutes, just sooner.
+
+---
+
 ## Large lists (batch mode)
 
-A GitHub job can run for at most 6 hours, so each run works for **5.5 hours** (`TIME_BUDGET_MINUTES` in the workflow), then saves and stops. `data/delivery/progress.json` records where it stopped, and the **next run continues from there**. Once every product × ZIP pair is done, the pass is complete and the following run starts a new pass. If you change the input files, a new pass starts from the beginning. One-off runs with the boxes filled in don't use or change the progress.
+A GitHub job can run for at most 6 hours, so each job works for **5.5 hours** (`TIME_BUDGET_MINUTES` in the workflow), then saves and stops. Its progress file records where it stopped, and the **next run continues from there**:
+- If some jobs finished their block and others didn't, the next run starts **only the unfinished jobs**.
+- Once every job has finished, the pass is complete and the following run starts a new pass with all jobs.
+- **Keep the same Parallel jobs value until a pass is finished.** Changing it, or changing the input files, starts a new pass from the beginning.
+- One-off runs with the boxes filled in don't use or change the progress.
 
 For lists that need several runs per pass, start the next run (both boxes empty) after the previous one finishes. You can also start it while one is still running: it waits in the queue and then continues where the previous run stopped. Only one run waits in the queue, so starting a third replaces the waiting one.
 
-### How long it takes
-One run of 5.5 hours does about **3,500–4,000 checks** (fewer when there are only a few products per ZIP, because entering each ZIP takes about 11 seconds). Back-to-back runs do about **15,000 checks per day**.
+If a job fails, start a new run rather than using **Re-run failed jobs**. A re-run starts from the progress saved before the original run, so it checks some ZIPs again.
 
-| Products × ZIPs | Checks | Runs needed (5.5 h each) | Time per pass (runs back to back) | GitHub minutes per pass |
+### How long it takes
+One job running for 5.5 hours does about **3,500–4,000 checks**. It does fewer when there are only a few products per ZIP, because entering each ZIP takes about 11 seconds.
+
+| Products × ZIPs | Checks | 1 job | 4 parallel jobs | GitHub minutes per pass |
 |---|---|---|---|---|
-| 100 × 10 | 1,000 | 1 | ~1.5 hours | ~90 |
-| 1,000 × 10 | 10,000 | 3 | ~1 day | ~1,000 |
-| 1,000 × 50 | 50,000 | 13 | ~3.5 days | ~4,600 |
-| 1,000 × 750 | 750,000 | ~190 | **~7 weeks** | ~70,000 |
+| 5 × 669 (current input) | 3,345 | ~7 h, 2 runs | ~1 h 50 min, 1 run | ~450 |
+| 100 × 10 | 1,000 | ~1.5 h, 1 run | ~30 min, 1 run | ~100 |
+| 1,000 × 10 | 10,000 | ~15 h, 3 runs | ~4.5 h, 1 run | ~1,000 |
+| 1,000 × 50 | 50,000 | ~3 days, 14 runs | ~20 h, 4 runs | ~4,600 |
+| 1,000 × 750 | 750,000 | ~7 weeks, ~200 runs | **~12 days, ~53 runs** | ~70,000 |
+
+The times assume you start each run as soon as the previous one ends.
 
 Included GitHub Actions minutes per month: **2,000** for a private repo on the Free plan (3,000 on Pro/Team). Public repos don't use minutes on standard runners, but then your product list and results are public.
 
 ### Making big lists practical
 - **Cut the ZIP list.** The estimate depends on the delivery region, not the exact ZIP. For example, 30303 and 30318 in Atlanta give identical results. Check a sample of products (e.g. 20) at all your ZIPs once, group ZIPs that returned identical results, and keep one ZIP per group.
-- **Check less often.** Delivery estimates move slowly. A weekly pass of the full catalogue plus a daily run of a short priority list is usually enough.
-- **Don't run many jobs in parallel to go faster.** That multiplies the load on Ashley's site, and getting blocked is the quickest way to stop collecting anything.
+- **Check less often.** Delivery estimates move slowly. A weekly pass of the full catalogue plus a frequent run of a short priority list is usually enough.
+- **Keep parallel jobs modest.** Together the jobs multiply the load on Ashley's site, and getting blocked is the quickest way to stop collecting anything.
 
 At large scale, the daily history files add several MB to the repo per day. If the repo grows too big, keep results as run artifacts or in a database instead.
 
@@ -147,7 +175,7 @@ At large scale, the daily history files add several MB to the repo per day. If t
 | BLOCKED | The site refused the request (HTTP 403/406/429) |
 | ERROR | Timeout or crash, after one retry |
 
-After 3 blocked responses in a row the run stops, and those checks are retried on the next run. The job is marked failed (red) if any check is `ZIP_NOT_SET`, `BLOCKED` or `ERROR`, and GitHub emails you. Results collected before the failure are still saved.
+After 3 blocked responses in a row that job stops, and those checks are retried on the next run. The run is marked failed (red) if any check is `ZIP_NOT_SET`, `BLOCKED` or `ERROR`, and GitHub emails you. Results collected before the failure are still saved.
 
 ---
 
@@ -157,7 +185,7 @@ Running on GitHub Actions keeps your own IP address out of it: every request com
 
 - uses a **real Chrome browser** (Playwright) for ashleyfurniture.com, doing what a shopper does: click "Delivering to", type the ZIP, open the product;
 - uses plain HTTP with an honest User-Agent for the store directory, reading only what its `robots.txt` allows (sitemaps and store pages, not the disallowed `/umbraco/` search endpoint);
-- goes slowly (one browser, 3 s between product pages, no images or fonts downloaded; 3 parallel requests for store pages) and retries politely;
+- goes slowly (one browser per job, 3 s between product pages, no images or fonts downloaded; 4 jobs at once by default, at most 6; 3 parallel requests for store pages) and retries politely;
 - **stops after 3 blocked responses in a row** instead of hammering, waits a minute after each block, and saves screenshots so you can see what happened.
 
 It deliberately does **not** rotate proxies, spoof browser fingerprints or use "stealth" plugins. If you start seeing `BLOCKED`:
@@ -178,6 +206,7 @@ python -m playwright install chromium
 python -m unittest discover -s tests -v                # offline tests
 python -m scraper.stores --limit 20 --out /tmp/stores_sample.csv
 python -m scraper.delivery --products B794B3 --zips 75201 --headful   # --headful shows the browser
+python -m scraper.delivery --shard 2/4                                # only the 2nd quarter of input/zipcodes.csv
 ```
 From outside the US the site shows a "Stay on site" pop-up; the script closes it.
 
@@ -187,6 +216,7 @@ From outside the US the site shows a "Stay on site" pop-up; the script closes it
 .github/workflows/delivery-eta.yml    workflow 2
 scraper/stores.py                     store directory scraper (sitemaps -> store pages -> CSV)
 scraper/delivery.py                   delivery ETA scraper (Playwright)
+scraper/merge.py                      combines the parallel jobs' results (workflow 2's last job)
 scraper/jsliteral.py                  reads the data object embedded in product pages (no code is executed)
 scraper/common.py                     CSV / time / summary helpers
 input/products.csv, input/zipcodes.csv  default inputs
@@ -194,7 +224,7 @@ tests/test_parsers.py                 offline tests (run before every workflow)
 data/stores/ashley_stores.csv         store list (written by workflow 1)
 data/delivery/latest_run.csv          last delivery run (written by workflow 2)
 data/delivery/history/<date>.csv      every delivery check, one file per day
-data/delivery/progress.json           batch-mode position in the current pass
+data/delivery/progress/              batch-mode position of each parallel job in the current pass
 ```
 
 ## When the site changes
