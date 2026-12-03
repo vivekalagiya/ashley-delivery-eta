@@ -44,7 +44,7 @@ The workflows already request `contents: write`. This setting matters only if yo
    - it can also be downloaded from the run page under **Artifacts → ashley-stores**.
    - The run page's **Summary** shows store counts by country.
 
-It also runs automatically every Monday. To change that, edit the `cron` line in `.github/workflows/scrape-stores.yml`.
+It runs only when you start it. Run it again whenever you want a fresh store list.
 
 ### Step B: delivery ETA for your products
 Option 1, quick one-off run:
@@ -54,7 +54,7 @@ Option 1, quick one-off run:
    - ZIP codes: `75201, 30318, 10001`
 3. Click **Run workflow**.
 
-Option 2, a saved list (also used by the daily schedule):
+Option 2, a saved list:
 1. Edit `input/products.csv` with one product URL **or** SKU per line.
 2. Edit `input/zipcodes.csv` with one 5-digit US ZIP per line. Use residential ZIPs: PO-box-only ZIPs such as 30301 return `OUT_OF_REGION`, because nothing can be delivered there.
 3. Commit and push, then **Run workflow** with both boxes empty.
@@ -70,7 +70,7 @@ Results:
 
 Rows are saved as each check finishes, and the results are committed even if the job fails or times out.
 
-The daily schedule (14:00 UTC) uses the input files. Change or delete the `schedule:` block in `.github/workflows/delivery-eta.yml` to suit.
+Neither workflow runs on a schedule. They run only when you click **Run workflow**.
 
 ---
 
@@ -78,12 +78,12 @@ The daily schedule (14:00 UTC) uses the input files. Change or delete the `sched
 
 A GitHub job can run for at most 6 hours, so each run works for **5.5 hours** (`TIME_BUDGET_MINUTES` in the workflow), then saves and stops. `data/delivery/progress.json` records where it stopped, and the **next run continues from there**. Once every product × ZIP pair is done, the pass is complete and the following run starts a new pass. If you change the input files, a new pass starts from the beginning. One-off runs with the boxes filled in don't use or change the progress.
 
-For lists that need several runs per pass, change the schedule in `.github/workflows/delivery-eta.yml` to every 6 hours: `cron: "0 */6 * * *"`.
+For lists that need several runs per pass, start the next run (both boxes empty) after the previous one finishes. You can also start it while one is still running: it waits in the queue and then continues where the previous run stopped. Only one run waits in the queue, so starting a third replaces the waiting one.
 
 ### How long it takes
-One run of 5.5 hours does about **3,500–4,000 checks**. Running every 6 hours gives about **15,000 checks per day**.
+One run of 5.5 hours does about **3,500–4,000 checks** (fewer when there are only a few products per ZIP, because entering each ZIP takes about 11 seconds). Back-to-back runs do about **15,000 checks per day**.
 
-| Products × ZIPs | Checks | Runs needed (5.5 h each) | Time per pass (every-6-hour schedule) | GitHub minutes per pass |
+| Products × ZIPs | Checks | Runs needed (5.5 h each) | Time per pass (runs back to back) | GitHub minutes per pass |
 |---|---|---|---|---|
 | 100 × 10 | 1,000 | 1 | ~1.5 hours | ~90 |
 | 1,000 × 10 | 10,000 | 3 | ~1 day | ~1,000 |

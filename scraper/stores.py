@@ -43,7 +43,7 @@ log = logging.getLogger("stores")
 
 BASE_URL = "https://stores.ashleyfurniture.com"
 SITEMAP_INDEX = f"{BASE_URL}/sitemap_index.xml"
-USER_AGENT = "AshleyStoreDirectoryScraper/1.0 (scheduled GitHub Actions job; respects robots.txt)"
+USER_AGENT = "AshleyStoreDirectoryScraper/1.0 (GitHub Actions job; respects robots.txt)"
 
 # /store/us/texas/abilene/4597-southwest-dr/            -> a store
 # /store/us/texas/abilene/4597-southwest-dr/luxe/       -> that store's Luxe gallery page

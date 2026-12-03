@@ -11,10 +11,7 @@ on:
         description: "US ZIP codes, comma-separated. Leave empty to use input/zipcodes.csv"
         required: false
         default: ""
-  schedule:
-    # Daily at 14:00 UTC. For big lists that need several runs per pass, use every 6 hours instead:
-    #   - cron: "0 */6 * * *"
-    - cron: "0 14 * * *"
+  # No schedule: runs only when started manually.
 
 permissions:
   contents: write # lets the job commit results back to the repo

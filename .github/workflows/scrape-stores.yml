@@ -1,9 +1,7 @@
 name: 1 - Scrape Ashley stores
 
 on:
-  workflow_dispatch: # "Run workflow" button in the Actions tab
-  schedule:
-    - cron: "30 3 * * 1" # every Monday 03:30 UTC
+  workflow_dispatch: # "Run workflow" button in the Actions tab; no schedule, runs only when started manually
 
 permissions:
   contents: write # lets the job commit the CSV back to the repo
