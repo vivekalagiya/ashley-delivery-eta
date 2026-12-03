@@ -1,0 +1,56 @@
+name: 1 - Scrape Ashley stores
+
+on:
+  workflow_dispatch: # "Run workflow" button in the Actions tab
+  schedule:
+    - cron: "30 3 * * 1" # every Monday 03:30 UTC
+
+permissions:
+  contents: write # lets the job commit the CSV back to the repo
+
+concurrency:
+  group: data-commit # never two jobs pushing data at the same time
+  cancel-in-progress: false
+
+jobs:
+  stores:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Scrape all stores
+        run: python -m scraper.stores --out data/stores/ashley_stores.csv
+
+      - name: Upload CSV as artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ashley-stores
+          path: data/stores/ashley_stores.csv
+          if-no-files-found: warn
+
+      - name: Commit CSV to repo
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/stores/
+          if git diff --cached --quiet; then
+            echo "Store list unchanged."
+            exit 0
+          fi
+          git commit -m "data: Ashley store list $(date -u +%Y-%m-%d)"
+          git pull --rebase
+          git push

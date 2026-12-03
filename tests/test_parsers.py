@@ -1,0 +1,193 @@
+"""Offline tests for the parsing code. Run: python -m unittest discover -s tests -v"""
+import unittest
+from datetime import date, datetime, timezone
+
+from scraper.delivery import (
+    MESSAGE_NOT_PARSED,
+    OK,
+    OUT_OF_REGION,
+    PRODUCT_NOT_FOUND,
+    ZIP_NOT_SET,
+    build_row,
+    extract_inventory,
+    normalize_product,
+    normalize_zip,
+    parse_delivery_message,
+    read_list_file,
+    split_list,
+)
+from scraper.jsliteral import find_js_objects, parse_js_object
+from scraper.stores import parse_store_page, store_paths_from_sitemap
+
+TODAY = date(2026, 12, 3)  # a Thursday
+
+KIT_PAGE = (
+    'data:{product:{id:"B794B3"},offers:__sveltekit_x.defer(4),inventory:{status:"KIT_INVENTORY",sku:"B794B3",'
+    'zipCode:"75201",delivery_method:"HD",overallStatus:"LIMITED_STOCK",estimatedDeliveryDate:"2026-12-03",'
+    'deliveryMessage:"Delivers within 7 days",bestDate:"2026-12-03T00:00:00Z",whiteGlove:false,'
+    'components:[{sku:"B794-181",quantity:4,status:"LIMITED_STOCK",inventory:4,deliveryDate:"2026-12-03T00:00:00Z"}]},'
+    "storeInventory:__sveltekit_x.defer(5),trueLoyal:void 0}"
+)
+SINGLE_PAGE = (
+    'x={inventory:{status:"LIMITED_STOCK",sku:"3200538",zipCode:"75201",overallStatus:"LIMITED_STOCK",'
+    'delivery_method:"HD",deliveryMessage:"Delivers within 1 to 2 weeks",bestDate:"2026-12-08T00:00:00Z",'
+    "whiteGlove:false,quantity:2},reviews:k.defer(6)}"
+)
+OUT_OF_REGION_PAGE = (
+    'y={inventory:{status:"OUT_OF_REGION",overallStatus:"OUT_OF_REGION",title:"Out of Region",'
+    'delivery_method:"HD",zipCode:"99501"},storeInventory:k.defer(5)}'
+)
+PRODUCT_LD = (
+    '<script type="application/ld+json">{"@context":"https://schema.org/","@type":"Product",'
+    '"name":"Amesley Sofa","sku":"3200538","url":"https://www.ashleyfurniture.com/p/amesley_sofa/3200538.html"}</script>'
+)
+
+
+class JSLiteralTests(unittest.TestCase):
+    def test_literals_and_non_data(self):
+        value = parse_js_object('{a:1,"b":"x\\"y",c:[true,null,void 0],d:foo.bar(1,")"),e:-2.5,f:\'s\'}')
+        self.assertEqual(value, {"a": 1, "b": 'x"y', "c": [True, None, None], "d": None, "e": -2.5, "f": "s"})
+
+    def test_find_skips_numeric_inventory_fields(self):
+        found = list(find_js_objects(KIT_PAGE, "inventory"))
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]["components"][0]["inventory"], 4)
+
+
+class DeliveryMessageTests(unittest.TestCase):
+    def check(self, message, earliest, latest):
+        self.assertEqual(parse_delivery_message(message, TODAY), (earliest, latest), message)
+
+    def test_within_days(self):
+        self.check("Delivers within 7 days", None, date(2026, 12, 10))
+
+    def test_week_range(self):
+        self.check("Delivers within 1 to 2 weeks", date(2026, 12, 10), date(2026, 12, 17))
+
+    def test_dash_range_business_days(self):
+        # Thu + 3 business days = Tue; + 5 = Thu
+        self.check("Ships in 3-5 business days", date(2026, 12, 8), date(2026, 12, 10))
+
+    def test_explicit_dates_roll_into_next_year(self):
+        self.check("Arrives Dec 28 - Jan 4", date(2026, 12, 28), date(2027, 1, 4))
+        self.check("Delivers by January 15", None, date(2027, 1, 15))
+        self.check("Estimated delivery 12/19/2026", date(2026, 12, 19), date(2026, 12, 19))
+
+    def test_words_that_look_like_months_are_ignored(self):
+        self.check("Marketplace item, delivers within 3 weeks", None, date(2026, 12, 24))
+
+    def test_unparseable(self):
+        self.check("Out of Region", None, None)
+        self.check("", None, None)
+
+
+class BuildRowTests(unittest.TestCase):
+    scraped_at = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
+
+    def row(self, page, zip_code="75201", title="Amesley Sofa | Ashley", label="", message=""):
+        return build_row(
+            product=normalize_product("3200538"), zip_code=zip_code, scraped_at=self.scraped_at,
+            page_html=page, page_title=title, final_url="https://www.ashleyfurniture.com/p/-/3200538.html",
+            dom_label=label, dom_message=message,
+        )
+
+    def test_ok_row(self):
+        r = self.row(SINGLE_PAGE + PRODUCT_LD, label="White Glove or Doorstep Delivery 75201")
+        self.assertEqual(r["result"], OK)
+        self.assertEqual((r["min_delivery_days"], r["total_delivery_days"]), (7, 14))
+        self.assertEqual(r["delivery_date"], "2026-12-17")
+        self.assertEqual(r["delivery_label"], "White Glove or Doorstep Delivery")
+        self.assertEqual(r["product_name"], "Amesley Sofa")
+        self.assertEqual(r["product_url"], "https://www.ashleyfurniture.com/p/amesley_sofa/3200538.html")
+        self.assertEqual(r["stock_status"], "LIMITED_STOCK")
+
+    def test_out_of_region(self):
+        r = self.row(OUT_OF_REGION_PAGE, zip_code="99501")
+        self.assertEqual(r["result"], OUT_OF_REGION)
+        self.assertEqual(r["delivery_message"], "Out of Region")
+
+    def test_zip_mismatch(self):
+        self.assertEqual(self.row(SINGLE_PAGE, zip_code="30301")["result"], ZIP_NOT_SET)
+
+    def test_not_found(self):
+        self.assertEqual(self.row("", title="Ashley US Search Results - No Results")["result"], PRODUCT_NOT_FOUND)
+
+    def test_falls_back_to_visible_text(self):
+        r = self.row("<html></html>", message="Delivers within 7 days")
+        self.assertEqual((r["result"], r["total_delivery_days"]), (OK, 7))
+        self.assertEqual(self.row("<html></html>", message="Call store")["result"], MESSAGE_NOT_PARSED)
+
+    def test_extract_inventory_kit(self):
+        self.assertEqual(extract_inventory(KIT_PAGE)["deliveryMessage"], "Delivers within 7 days")
+
+
+class InputTests(unittest.TestCase):
+    def test_products(self):
+        p = normalize_product("https://www.ashleyfurniture.com/p/kristiland/B794B3.html?x=1#reviews")
+        self.assertEqual((p.url, p.sku), ("https://www.ashleyfurniture.com/p/kristiland/B794B3.html?x=1", "B794B3"))
+        self.assertEqual(normalize_product(" b794b3 ").url, "https://www.ashleyfurniture.com/p/-/B794B3.html")
+        self.assertEqual(normalize_product("ashleyfurniture.com/p/x/1.html").url, "https://www.ashleyfurniture.com/p/x/1.html")
+        with self.assertRaises(ValueError):
+            normalize_product("https://example.com/p/x/B794B3.html")
+
+    def test_zips(self):
+        self.assertEqual(normalize_zip("2134"), "02134")
+        self.assertEqual(normalize_zip("75201-1234"), "75201")
+        with self.assertRaises(ValueError):
+            normalize_zip("380007A")
+
+    def test_split_and_files(self):
+        self.assertEqual(split_list("a, b\nc;;"), ["a", "b", "c"])
+        import tempfile, pathlib
+        with tempfile.TemporaryDirectory() as d:
+            f = pathlib.Path(d, "z.csv")
+            f.write_text("zip_code\n# comment\n75201\n\n30301\n", encoding="utf-8")
+            self.assertEqual(read_list_file(f, ("zip_code",)), ["75201", "30301"])
+
+
+class StoreTests(unittest.TestCase):
+    def test_sitemap_paths(self):
+        xml = (
+            "<urlset><url><loc>https://stores.ashleyfurniture.com/store/us/texas/</loc></url>"
+            "<url><loc>https://stores.ashleyfurniture.com/store/us/texas/abilene/4597-southwest-dr/</loc></url>"
+            "<url><loc>https://stores.ashleyfurniture.com/store/us/texas/abilene/4597-southwest-dr/luxe/</loc></url>"
+            "<url><loc>https://stores.ashleyfurniture.com/store/au/victoria/pakenham/9000761144/</loc></url></urlset>"
+        )
+        self.assertEqual(store_paths_from_sitemap(xml), {
+            "/store/us/texas/abilene/4597-southwest-dr/": {"luxe"},
+            "/store/au/victoria/pakenham/9000761144/": set(),
+        })
+
+    def test_store_page(self):
+        page = """<html><head><script type="application/ld+json">
+        {"@type":"FurnitureStore","name":"Ashley Store Coeur d&#39;Alene, ID","telephone":"+12085550100",
+         "geo":{"latitude":"47.7","longitude":"-116.8"},
+         "address":{"addressCountry":"US","addressLocality":"Coeur d'Alene","addressRegion":"ID",
+                    "postalCode":"83815","streetAddress":"1 Main St"},
+         "openingHoursSpecification":[{"dayOfWeek":"http://schema.org/Monday","opens":"10:00AM","closes":"09:00PM"},
+                                      {"dayOfWeek":"http://schema.org/Sunday","opens":"Closed","closes":"Closed"}],
+         "aggregateRating":4.6}
+        </script></head><body><div data-id="7710000123" data-country-code="US" data-lat="1" data-lng="2">
+        <div class="city-details"><h2 class="location-name">Ashley Store</h2></div></div></body></html>"""
+        row = parse_store_page(page, "https://stores.ashleyfurniture.com/store/us/idaho/x/1-main-st/")
+        self.assertEqual(row["store_id"], "7710000123")
+        self.assertEqual(row["store_name"], "Ashley Store Coeur d'Alene, ID")
+        self.assertEqual(row["store_type"], "Ashley Store")
+        self.assertEqual((row["city"], row["state"], row["postal_code"]), ("Coeur d'Alene", "ID", "83815"))
+        self.assertEqual((row["latitude"], row["longitude"]), ("47.7", "-116.8"))
+        self.assertEqual(row["hours"], "Mon 10:00AM-09:00PM; Sun closed")
+        self.assertEqual(row["rating"], "4.6")
+
+    def test_store_page_without_json_ld(self):
+        page = """<div data-id="9" data-country-code="US" data-lat="3" data-lng="4"><div class="city-details">
+        <h2 class="location-name">Ashley Outlet</h2><a href="tel:+1205" data-phone="+1205">x</a>
+        <div class="address address1">5960 Chalkville Mountain Rd</div>
+        <div class="address address2">Birmingham, AL, 35235</div></div></div>"""
+        row = parse_store_page(page, "u")
+        self.assertEqual((row["street_address"], row["city"], row["state"], row["postal_code"]),
+                         ("5960 Chalkville Mountain Rd", "Birmingham", "AL", "35235"))
+        self.assertEqual((row["phone"], row["latitude"], row["store_type"]), ("+1205", "3", "Ashley Outlet"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,76 @@
+name: 2 - Ashley delivery ETA
+
+on:
+  workflow_dispatch: # "Run workflow" button; both boxes optional
+    inputs:
+      products:
+        description: "Product URLs or SKUs, comma-separated. Leave empty to use input/products.csv"
+        required: false
+        default: ""
+      zip_codes:
+        description: "US ZIP codes, comma-separated. Leave empty to use input/zipcodes.csv"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 14 * * *" # every day 14:00 UTC (8 or 9 am US Central)
+
+permissions:
+  contents: write # lets the job commit results back to the repo
+
+concurrency:
+  group: data-commit
+  cancel-in-progress: false
+
+env:
+  REPORT_TIMEZONE: America/Chicago # dates like "within 7 days" are counted in this timezone
+
+jobs:
+  delivery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies and Chromium
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check delivery estimates
+        env:
+          # passed through env, never pasted into the script, so typed input can't inject shell commands
+          PRODUCTS: ${{ inputs.products }}
+          ZIP_CODES: ${{ inputs.zip_codes }}
+        run: python -m scraper.delivery --products "$PRODUCTS" --zips "$ZIP_CODES"
+
+      - name: Upload results and debug screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: delivery-eta-${{ github.run_number }}
+          path: |
+            data/delivery/latest_run.csv
+            debug/
+          if-no-files-found: warn
+
+      - name: Commit results to repo
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/delivery/
+          if git diff --cached --quiet; then
+            echo "No new results."
+            exit 0
+          fi
+          git commit -m "data: delivery ETA run ${{ github.run_number }}"
+          git pull --rebase
+          git push
