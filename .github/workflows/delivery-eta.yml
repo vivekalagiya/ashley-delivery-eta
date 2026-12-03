@@ -12,22 +12,26 @@ on:
         required: false
         default: ""
   schedule:
-    - cron: "0 14 * * *" # every day 14:00 UTC (8 or 9 am US Central)
+    # Daily at 14:00 UTC. For big lists that need several runs per pass, use every 6 hours instead:
+    #   - cron: "0 */6 * * *"
+    - cron: "0 14 * * *"
 
 permissions:
   contents: write # lets the job commit results back to the repo
 
 concurrency:
-  group: data-commit
+  group: delivery-eta # one delivery run at a time; a queued run continues where the last stopped
   cancel-in-progress: false
 
 env:
   REPORT_TIMEZONE: America/Chicago # dates like "within 7 days" are counted in this timezone
+  DELAY_SECONDS: "3" # pause between product pages; keep it polite
+  TIME_BUDGET_MINUTES: "330" # stop starting new checks after 5.5 h (GitHub's job limit is 6 h)
 
 jobs:
   delivery:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v7
 
@@ -49,10 +53,14 @@ jobs:
           # passed through env, never pasted into the script, so typed input can't inject shell commands
           PRODUCTS: ${{ inputs.products }}
           ZIP_CODES: ${{ inputs.zip_codes }}
-        run: python -m scraper.delivery --products "$PRODUCTS" --zips "$ZIP_CODES"
+        run: >
+          python -m scraper.delivery
+          --products "$PRODUCTS" --zips "$ZIP_CODES"
+          --delay "$DELAY_SECONDS" --time-budget-minutes "$TIME_BUDGET_MINUTES"
 
+      # The steps below run even after a failure or timeout, so finished checks are never lost.
       - name: Upload results and debug screenshots
-        if: ${{ !cancelled() }}
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: delivery-eta-${{ github.run_number }}
@@ -62,7 +70,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Commit results to repo
-        if: ${{ !cancelled() }}
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -72,5 +80,8 @@ jobs:
             exit 0
           fi
           git commit -m "data: delivery ETA run ${{ github.run_number }}"
-          git pull --rebase
-          git push
+          for attempt in 1 2 3; do
+            git pull --rebase && git push && exit 0
+            sleep $((attempt * 10))
+          done
+          exit 1

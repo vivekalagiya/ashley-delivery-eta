@@ -37,6 +37,46 @@ def count_csv_rows(path: Path) -> int:
         return max(sum(1 for _ in csv.reader(f)) - 1, 0)
 
 
+class CsvAppender:
+    """Write CSV rows one at a time, flushing each, so a cancelled or timed-out job keeps its work.
+
+    New files get a UTF-8 BOM so Excel shows accented names correctly.
+    """
+
+    def __init__(self, path: Path, fieldnames: Sequence[str], *, overwrite: bool = False) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        has_data = not overwrite and self.path.exists() and self.path.stat().st_size > 0
+        if has_data:
+            with self.path.open(newline="", encoding="utf-8-sig") as f:
+                header = next(csv.reader(f), [])
+            if header != list(fieldnames):
+                raise SystemExit(
+                    f"{self.path} has different columns than this version of the scraper writes. "
+                    "Rename or delete that file and run again."
+                )
+            self._file = self.path.open("a", newline="", encoding="utf-8")
+        else:
+            self._file = self.path.open("w", newline="", encoding="utf-8-sig")
+        self._writer = csv.DictWriter(self._file, fieldnames=fieldnames, extrasaction="ignore", lineterminator="\n")
+        if not has_data:
+            self._writer.writeheader()
+        self._file.flush()
+
+    def write(self, row: Mapping[str, object]) -> None:
+        self._writer.writerow(row)
+        self._file.flush()
+
+    def close(self) -> None:
+        self._file.close()
+
+    def __enter__(self) -> "CsvAppender":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
 def write_csv(
     path: Path,
     fieldnames: Sequence[str],
@@ -44,26 +84,9 @@ def write_csv(
     *,
     append: bool = False,
 ) -> None:
-    """Write rows to a CSV. New files get a UTF-8 BOM so Excel shows accented names correctly."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    has_data = path.exists() and path.stat().st_size > 0
-    if append and has_data:
-        with path.open(newline="", encoding="utf-8-sig") as f:
-            header = next(csv.reader(f), [])
-        if header != list(fieldnames):
-            raise SystemExit(
-                f"{path} has different columns than this version of the scraper writes. "
-                "Rename or delete that file and run again."
-            )
-        mode, encoding = "a", "utf-8"
-    else:
-        mode, encoding = "w", "utf-8-sig"
-    with path.open(mode, newline="", encoding=encoding) as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore", lineterminator="\n")
-        if mode == "w":
-            writer.writeheader()
+    with CsvAppender(path, fieldnames, overwrite=not append) as out:
         for row in rows:
-            writer.writerow(row)
+            out.write(row)
 
 
 def append_job_summary(markdown: str) -> None:

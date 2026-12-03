@@ -2,12 +2,19 @@
 import unittest
 from datetime import date, datetime, timezone
 
+import json
+import tempfile
+from pathlib import Path
+
 from scraper.delivery import (
     MESSAGE_NOT_PARSED,
     OK,
     OUT_OF_REGION,
     PRODUCT_NOT_FOUND,
     ZIP_NOT_SET,
+    DailyHistory,
+    Job,
+    Progress,
     build_row,
     extract_inventory,
     normalize_product,
@@ -15,6 +22,7 @@ from scraper.delivery import (
     parse_delivery_message,
     read_list_file,
     split_list,
+    visible_delivery_text,
 )
 from scraper.jsliteral import find_js_objects, parse_js_object
 from scraper.stores import parse_store_page, store_paths_from_sitemap
@@ -36,6 +44,17 @@ SINGLE_PAGE = (
 OUT_OF_REGION_PAGE = (
     'y={inventory:{status:"OUT_OF_REGION",overallStatus:"OUT_OF_REGION",title:"Out of Region",'
     'delivery_method:"HD",zipCode:"99501"},storeInventory:k.defer(5)}'
+)
+# Ground-shipped items: the record holds a template; the page shows the filled-in date.
+DS_PAGE = (
+    'z={inventory:{status:"IN_STOCK",sku:"M13631",zipCode:"36201",overallStatus:"IN_STOCK",'
+    'delivery_method:"DS",deliveryMessage:"Get It By {date}",bestDate:"2026-12-07T12:16:14",'
+    'whiteGlove:false,quantity:510},storeInventory:k.defer(5)}'
+)
+DS_VISIBLE = (
+    '<div><p class="delivery-details-heading text-xs font-bold svelte-44fouq">Free Ground Shipping '
+    '<a href="/set-delivery">36201</a></p></div> '
+    '<p class="delivery-details body-xs svelte-44fouq"><!--[-->Get It By December 7, 2026<!--]--></p>'
 )
 PRODUCT_LD = (
     '<script type="application/ld+json">{"@context":"https://schema.org/","@type":"Product",'
@@ -76,17 +95,21 @@ class DeliveryMessageTests(unittest.TestCase):
     def test_words_that_look_like_months_are_ignored(self):
         self.check("Marketplace item, delivers within 3 weeks", None, date(2026, 12, 24))
 
+    def test_get_it_by(self):
+        self.check("Get It By December 7, 2026", None, date(2026, 12, 7))
+
     def test_unparseable(self):
         self.check("Out of Region", None, None)
+        self.check("Get It By {date}", None, None)
         self.check("", None, None)
 
 
 class BuildRowTests(unittest.TestCase):
     scraped_at = datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
 
-    def row(self, page, zip_code="75201", title="Amesley Sofa | Ashley", label="", message=""):
+    def row(self, page, zip_code="75201", title="Amesley Sofa | Ashley", label="", message="", product="3200538"):
         return build_row(
-            product=normalize_product("3200538"), zip_code=zip_code, scraped_at=self.scraped_at,
+            product=normalize_product(product), zip_code=zip_code, scraped_at=self.scraped_at,
             page_html=page, page_title=title, final_url="https://www.ashleyfurniture.com/p/-/3200538.html",
             dom_label=label, dom_message=message,
         )
@@ -120,6 +143,57 @@ class BuildRowTests(unittest.TestCase):
     def test_extract_inventory_kit(self):
         self.assertEqual(extract_inventory(KIT_PAGE)["deliveryMessage"], "Delivers within 7 days")
 
+    def test_ground_shipping_uses_visible_date(self):
+        r = self.row(DS_PAGE + DS_VISIBLE, zip_code="36201", product="M13631")
+        self.assertEqual((r["result"], r["delivery_method"]), (OK, "DS"))
+        self.assertEqual(r["delivery_message"], "Get It By December 7, 2026")
+        self.assertEqual(r["delivery_label"], "Free Ground Shipping")
+        self.assertEqual((r["total_delivery_days"], r["delivery_date"]), (4, "2026-12-07"))
+
+    def test_ground_shipping_fills_template_when_text_missing(self):
+        r = self.row(DS_PAGE, zip_code="36201", product="M13631")
+        self.assertEqual((r["result"], r["delivery_message"]), (OK, "Get It By December 7, 2026"))
+
+    def test_visible_delivery_text(self):
+        self.assertEqual(visible_delivery_text(DS_VISIBLE), ("Free Ground Shipping 36201", "Get It By December 7, 2026"))
+
+
+class BatchTests(unittest.TestCase):
+    def job(self, zips=("75201", "30318")):
+        return Job(tuple(normalize_product(p) for p in ("A1", "B2", "C3")), tuple(zips))
+
+    def test_order_is_zip_by_zip(self):
+        job = self.job()
+        self.assertEqual(job.total, 6)
+        self.assertEqual([(z, p.sku) for z, p in map(job.item, range(4))],
+                         [("75201", "A1"), ("75201", "B2"), ("75201", "C3"), ("30318", "A1")])
+        self.assertEqual(job.end_of_zip_block(4), 6)
+
+    def test_progress_resumes_then_starts_new_pass(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d, "progress.json")
+            job = self.job()
+            p = Progress.load(path, job)
+            self.assertEqual((p.data["pass"], p.next_index), (1, 0))
+            p.advance(4)
+            p = Progress.load(path, job)
+            self.assertEqual((p.data["pass"], p.next_index), (1, 4))  # unfinished pass continues
+            p.advance(6)
+            self.assertTrue(json.loads(path.read_text())["last_pass_completed_utc"])
+            p = Progress.load(path, job)
+            self.assertEqual((p.data["pass"], p.next_index), (2, 0))  # finished -> new pass
+            p.advance(3)
+            p = Progress.load(path, self.job(zips=("75201", "10001")))
+            self.assertEqual((p.data["pass"], p.next_index), (3, 0))  # inputs changed -> new pass
+
+    def test_daily_history_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            history = DailyHistory(Path(d))
+            history.write({"scraped_at_local": "2026-12-03T23:59:00-06:00", "zip_code": "75201"})
+            history.write({"scraped_at_local": "2026-12-04T00:01:00-06:00", "zip_code": "75201"})
+            history.close()
+            self.assertEqual(sorted(f.name for f in Path(d).iterdir()), ["2026-12-03.csv", "2026-12-04.csv"])
+
 
 class InputTests(unittest.TestCase):
     def test_products(self):
@@ -138,7 +212,7 @@ class InputTests(unittest.TestCase):
 
     def test_split_and_files(self):
         self.assertEqual(split_list("a, b\nc;;"), ["a", "b", "c"])
-        import tempfile, pathlib
+        import pathlib
         with tempfile.TemporaryDirectory() as d:
             f = pathlib.Path(d, "z.csv")
             f.write_text("zip_code\n# comment\n75201\n\n30301\n", encoding="utf-8")

@@ -9,7 +9,7 @@ permissions:
   contents: write # lets the job commit the CSV back to the repo
 
 concurrency:
-  group: data-commit # never two jobs pushing data at the same time
+  group: scrape-stores # separate from delivery runs; they write different folders
   cancel-in-progress: false
 
 jobs:
@@ -52,5 +52,8 @@ jobs:
             exit 0
           fi
           git commit -m "data: Ashley store list $(date -u +%Y-%m-%d)"
-          git pull --rebase
-          git push
+          for attempt in 1 2 3; do
+            git pull --rebase && git push && exit 0
+            sleep $((attempt * 10))
+          done
+          exit 1

@@ -7,19 +7,27 @@ For each ZIP code:
 
 The product page embeds an `inventory` record for the chosen ZIP, e.g.
     {status:"LIMITED_STOCK", zipCode:"75201", deliveryMessage:"Delivers within 1 to 2 weeks", ...}
-This module reads that record (falling back to the visible text) and turns the message into dates.
+    {status:"IN_STOCK", delivery_method:"DS", deliveryMessage:"Get It By {date}", bestDate:"2026-12-07T12:16:14"}
+This module reads that record plus the visible text, and turns the message into dates.
+
+Large lists (batch mode): work is done in a fixed order (ZIP by ZIP). With --time-budget-minutes the
+run stops cleanly before GitHub's 6-hour job limit and data/delivery/progress.json remembers where it
+stopped; the next run continues from there. When every product x ZIP pair is done, a "pass" is
+complete and the following run starts a new pass. Runs given --products/--zips do not use progress.
 
 Usage:
-    python -m scraper.delivery                                   # uses input/products.csv x input/zipcodes.csv
-    python -m scraper.delivery --products "B794B3, https://www.ashleyfurniture.com/p/amesley_sofa/3200538.html" --zips 75201,30301
+    python -m scraper.delivery                                   # input/products.csv x input/zipcodes.csv
+    python -m scraper.delivery --products "B794B3, 3200538" --zips 75201,30318
 """
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import html as html_lib
 import json
 import logging
+import os
 import re
 import sys
 import time
@@ -30,12 +38,12 @@ from urllib.parse import quote, urlsplit, urlunsplit
 
 from scraper.common import (
     REPORT_TIMEZONE,
+    CsvAppender,
     append_job_summary,
     md_cell,
     now_utc,
     report_tz,
     setup_logging,
-    write_csv,
 )
 from scraper.jsliteral import find_js_objects
 
@@ -45,6 +53,8 @@ SITE = "https://www.ashleyfurniture.com"
 HOME = SITE + "/"
 BLOCK_STATUSES = {401, 403, 406, 429}
 MAX_BLOCKED_IN_A_ROW = 3
+BLOCK_BACKOFF_SECONDS = 60
+MAX_DEBUG_SNAPSHOTS = 30  # per run, so a big run doesn't fill the artifact with screenshots
 
 FIELDS = [
     "scraped_at_utc",
@@ -77,8 +87,8 @@ PRODUCT_NOT_FOUND = "PRODUCT_NOT_FOUND"
 ZIP_NOT_SET = "ZIP_NOT_SET"
 BLOCKED = "BLOCKED"
 ERROR = "ERROR"
-SKIPPED = "SKIPPED"
-FAILED_RESULTS = {ZIP_NOT_SET, BLOCKED, ERROR, SKIPPED}
+FAILED_RESULTS = {ZIP_NOT_SET, BLOCKED, ERROR}
+NO_SNAPSHOT_RESULTS = {OK, OUT_OF_REGION, PRODUCT_NOT_FOUND}
 
 
 # --------------------------------------------------------------------------- inputs
@@ -146,6 +156,89 @@ def dedupe(items):
     return out
 
 
+@dataclass(frozen=True)
+class Job:
+    """Every product at every ZIP, in a fixed order: all products for the 1st ZIP, then the 2nd ZIP, ..."""
+
+    products: tuple[ProductRef, ...]
+    zips: tuple[str, ...]
+
+    @property
+    def total(self) -> int:
+        return len(self.products) * len(self.zips)
+
+    def item(self, index: int) -> tuple[str, ProductRef]:
+        return self.zips[index // len(self.products)], self.products[index % len(self.products)]
+
+    def end_of_zip_block(self, index: int) -> int:
+        return (index // len(self.products) + 1) * len(self.products)
+
+    def fingerprint(self) -> str:
+        text = "\n".join(p.url for p in self.products) + "\n|\n" + "\n".join(self.zips)
+        return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+class Progress:
+    """Where a multi-run pass over a large input list got to (data/delivery/progress.json)."""
+
+    def __init__(self, path: Path, data: dict) -> None:
+        self.path = path
+        self.data = data
+
+    @classmethod
+    def load(cls, path: Path, job: Job) -> "Progress":
+        try:
+            old = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        except (OSError, json.JSONDecodeError):
+            old = {}
+        same_inputs = old.get("inputs_fingerprint") == job.fingerprint() and old.get("total") == job.total
+        if same_inputs and 0 <= int(old.get("next_index", 0)) < job.total:
+            return cls(path, old)  # continue the unfinished pass
+        return cls(path, {
+            "inputs_fingerprint": job.fingerprint(),
+            "products": len(job.products),
+            "zip_codes": len(job.zips),
+            "total": job.total,
+            "pass": int(old.get("pass", 0)) + 1,
+            "pass_started_utc": now_utc().isoformat(),
+            "next_index": 0,
+            "last_pass_completed_utc": old.get("last_pass_completed_utc", ""),
+            "updated_utc": now_utc().isoformat(),
+        })
+
+    @property
+    def next_index(self) -> int:
+        return int(self.data["next_index"])
+
+    def advance(self, next_index: int) -> None:
+        self.data["next_index"] = next_index
+        self.data["updated_utc"] = now_utc().isoformat()
+        if next_index >= self.data["total"]:
+            self.data["last_pass_completed_utc"] = self.data["updated_utc"]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, self.path)
+
+
+class DailyHistory:
+    """Append rows to data/delivery/history/<local date>.csv: one file per day keeps each file small."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self._open: dict[str, CsvAppender] = {}
+
+    def write(self, row: dict) -> None:
+        day = str(row.get("scraped_at_local", ""))[:10] or "unknown-date"
+        if day not in self._open:
+            self._open[day] = CsvAppender(self.folder / f"{day}.csv", FIELDS)
+        self._open[day].write(row)
+
+    def close(self) -> None:
+        for out in self._open.values():
+            out.close()
+
+
 # --------------------------------------------------------------------------- parsing
 
 
@@ -189,12 +282,13 @@ def _add_business_days(start: date, days: int) -> date:
 def parse_delivery_message(message: str, today: date) -> tuple[date | None, date | None]:
     """Turn Ashley's delivery text into (earliest, latest) dates, counted from `today`.
 
-    "Delivers within 7 days"        -> (None, today+7)     only an upper bound is promised
-    "Delivers within 1 to 2 weeks"  -> (today+7, today+14)
-    "Arrives Dec 12 - Dec 18"       -> (Dec 12, Dec 18)
+    "Delivers within 7 days"          -> (None, today+7)     only an upper bound is promised
+    "Delivers within 1 to 2 weeks"    -> (today+7, today+14)
+    "Get It By December 7, 2026"      -> (None, 2026-12-07)
+    "Arrives Dec 12 - Dec 18"         -> (Dec 12, Dec 18)
     """
     text = (message or "").strip()
-    if not text:
+    if not text or "{" in text:  # an unfilled template such as "Get It By {date}"
         return None, None
 
     dates: list[date] = []
@@ -271,8 +365,42 @@ def extract_product_ld(page_html: str) -> dict:
     return {}
 
 
+_DELIVERY_P = re.compile(
+    r'<p class="[^"]*(?<![\w-])delivery-details(-heading)?(?![\w-])[^"]*"[^>]*>(.*?)</p>',
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def visible_delivery_text(page_html: str) -> tuple[str, str]:
+    """The delivery heading and message as shown to the shopper (both are server-rendered)."""
+    label = message = ""
+    for m in _DELIVERY_P.finditer(page_html):
+        text = _text(re.sub(r"<[^>]+>", " ", m.group(2)))
+        if m.group(1) and not label:
+            label = text
+        elif not m.group(1) and not message:
+            message = text
+    return label, message
+
+
 def _text(value: object) -> str:
     return re.sub(r"\s+", " ", html_lib.unescape(str(value or ""))).strip()
+
+
+def _iso_date(value: object) -> date | None:
+    try:
+        return date.fromisoformat(str(value or "")[:10])
+    except ValueError:
+        return None
+
+
+def fill_message_template(message: str, inventory: dict) -> str:
+    """'Get It By {date}' -> 'Get It By December 7, 2026', using the record's bestDate."""
+    if "{date}" in message:
+        best = _iso_date(inventory.get("bestDate")) or _iso_date(inventory.get("estimatedDeliveryDate"))
+        if best:
+            message = message.replace("{date}", f"{best:%B} {best.day}, {best.year}")
+    return message
 
 
 def build_row(
@@ -283,8 +411,8 @@ def build_row(
     page_html: str,
     page_title: str,
     final_url: str,
-    dom_label: str,
-    dom_message: str,
+    dom_label: str = "",
+    dom_message: str = "",
 ) -> dict:
     """Everything that can be worked out from one loaded product page."""
     local = scraped_at.astimezone(report_tz())
@@ -302,14 +430,23 @@ def build_row(
 
     ld = extract_product_ld(page_html)
     inventory = extract_inventory(page_html)
+    html_label, html_message = visible_delivery_text(page_html)
+    visible_label = _text(dom_label) or html_label
+    visible_message = _text(dom_message) or html_message
     row["product_name"] = _text(ld.get("name")) or re.sub(r"\s*\|\s*Ashley\s*$", "", title)
     row["sku"] = _text(ld.get("sku") or inventory.get("sku") or product.sku)
     if ld.get("url"):
         row["product_url"] = _text(ld["url"])
 
     status = _text(inventory.get("overallStatus") or inventory.get("status"))
-    message = _text(inventory.get("deliveryMessage") or inventory.get("title")) or _text(dom_message)
-    label = _text(dom_label)
+    message = _text(inventory.get("deliveryMessage") or inventory.get("title"))
+    if not message or "{" in message:
+        # a template such as "Get It By {date}": use what the shopper sees, else fill it in ourselves
+        if visible_message and "{" not in visible_message:
+            message = visible_message
+        elif message:
+            message = fill_message_template(message, inventory)
+    label = visible_label
     if label.endswith(zip_code):
         label = label[: -len(zip_code)].strip()
     row.update({
@@ -351,6 +488,24 @@ class ZipError(RuntimeError):
 
 class BlockedError(RuntimeError):
     pass
+
+
+def _skip_heavy_resources(route) -> None:
+    """Don't download images, video or fonts: the data is in the HTML. Faster, and lighter on the site."""
+    if route.request.resource_type in ("image", "media", "font"):
+        route.abort()
+    else:
+        route.continue_()
+
+
+def new_browser_context(browser):
+    context = browser.new_context(
+        locale="en-US",
+        timezone_id=REPORT_TIMEZONE,
+        viewport={"width": 1366, "height": 900},
+    )
+    context.route("**/*", _skip_heavy_resources)
+    return context
 
 
 def _dismiss_popups(page) -> None:
@@ -408,20 +563,6 @@ def set_zip(page, zip_code: str) -> None:
     raise ZipError(f"could not set ZIP {zip_code} on the site")
 
 
-def _visible_delivery_text(page) -> tuple[str, str]:
-    label = message = ""
-    try:
-        heading = page.locator("p.delivery-details-heading").first
-        if heading.count():
-            label = heading.inner_text(timeout=3000)
-        details = page.locator("p.delivery-details").first
-        if details.count():
-            message = details.inner_text(timeout=3000)
-    except Exception:
-        pass
-    return label, message
-
-
 def check_product(page, product: ProductRef, zip_code: str) -> dict:
     scraped_at = now_utc()
     response = page.goto(product.url, wait_until="domcontentloaded", timeout=60_000)
@@ -432,8 +573,6 @@ def check_product(page, product: ProductRef, zip_code: str) -> dict:
         page_html = response.text() if response else page.content()
     except Exception:
         page_html = page.content()
-    page.wait_for_timeout(1500)
-    label, message = _visible_delivery_text(page)
     return build_row(
         product=product,
         zip_code=zip_code,
@@ -441,22 +580,10 @@ def check_product(page, product: ProductRef, zip_code: str) -> dict:
         page_html=page_html,
         page_title=page.title(),
         final_url=page.url,
-        dom_label=label,
-        dom_message=message,
     )
 
 
-def _save_debug(page, debug_dir: Path, name: str) -> None:
-    try:
-        debug_dir.mkdir(parents=True, exist_ok=True)
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:80]
-        page.screenshot(path=str(debug_dir / f"{safe}.png"), full_page=False)
-        (debug_dir / f"{safe}.html").write_text(page.content(), encoding="utf-8")
-    except Exception as exc:
-        log.debug("could not save debug files: %s", exc)
-
-
-def _failure_row(product: ProductRef, zip_code: str, result: str, error: str) -> dict:
+def failure_row(product: ProductRef, zip_code: str, result: str, error: str) -> dict:
     ts = now_utc()
     return {
         "scraped_at_utc": ts.isoformat(),
@@ -470,85 +597,182 @@ def _failure_row(product: ProductRef, zip_code: str, result: str, error: str) ->
     }
 
 
-def run(products: list[ProductRef], zips: list[str], *, delay: float, headful: bool, debug_dir: Path) -> list[dict]:
+def check_with_retry(page, product: ProductRef, zip_code: str) -> dict:
+    """One product at one ZIP: retries once on errors and re-sets the ZIP once if the site lost it."""
+    row: dict = {}
+    for attempt in (1, 2):
+        try:
+            row = check_product(page, product, zip_code)
+        except BlockedError as exc:
+            return failure_row(product, zip_code, BLOCKED, str(exc))
+        except Exception as exc:
+            row = failure_row(product, zip_code, ERROR, f"{type(exc).__name__}: {exc}"[:300])
+            if attempt == 1:
+                log.warning("%s @ %s failed, retrying: %s", product.raw, zip_code, exc)
+                time.sleep(10)
+            continue
+        if row["result"] == ZIP_NOT_SET and attempt == 1:
+            log.warning("%s: site lost the ZIP, setting it again", product.raw)
+            try:
+                set_zip(page, zip_code)
+            except BlockedError as exc:
+                return failure_row(product, zip_code, BLOCKED, str(exc))
+            except ZipError:
+                return row
+            continue
+        return row
+    return row
+
+
+class Snapshots:
+    """Screenshot + HTML of problem pages, capped per run."""
+
+    def __init__(self, folder: Path, limit: int = MAX_DEBUG_SNAPSHOTS) -> None:
+        self.folder, self.left = folder, limit
+
+    def save(self, page, name: str) -> None:
+        if self.left <= 0:
+            return
+        self.left -= 1
+        try:
+            self.folder.mkdir(parents=True, exist_ok=True)
+            safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", name)[:80]
+            page.screenshot(path=str(self.folder / f"{safe}.png"), full_page=False)
+            (self.folder / f"{safe}.html").write_text(page.content(), encoding="utf-8")
+        except Exception as exc:
+            log.debug("could not save debug files: %s", exc)
+
+
+@dataclass
+class RunOutcome:
+    next_index: int
+    checks_done: int
+    stop_reason: str  # "" when everything up to job.total was done
+
+
+def run(
+    job: Job,
+    start_index: int,
+    *,
+    on_row,
+    on_progress=None,
+    delay: float,
+    headful: bool,
+    debug_dir: Path,
+    time_budget_minutes: float = 0,
+) -> RunOutcome:
     from playwright.sync_api import sync_playwright
 
-    rows: list[dict] = []
-    blocked_in_a_row = 0
+    deadline = time.monotonic() + time_budget_minutes * 60 if time_budget_minutes else None
+    snapshots = Snapshots(debug_dir)
+    index, done, stop_reason = start_index, 0, ""
+    blocked_in_a_row, first_blocked_index = 0, None
+
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=not headful)
+        context = page = None
+        current_zip = None
         try:
-            for zip_code in zips:
+            while index < job.total:
+                if deadline and time.monotonic() >= deadline:
+                    stop_reason = "time budget used up"
+                    break
                 if blocked_in_a_row >= MAX_BLOCKED_IN_A_ROW:
-                    rows += [_failure_row(p, zip_code, SKIPPED, "stopped after repeated blocks") for p in products]
-                    continue
-                context = browser.new_context(
-                    locale="en-US",
-                    timezone_id=REPORT_TIMEZONE,
-                    viewport={"width": 1366, "height": 900},
-                )
-                page = context.new_page()
-                try:
+                    stop_reason = f"site blocked {blocked_in_a_row} requests in a row"
+                    index = first_blocked_index  # retry those next run
+                    break
+                zip_code, product = job.item(index)
+
+                if zip_code != current_zip:
+                    if context:
+                        context.close()
+                    context = new_browser_context(browser)
+                    page = context.new_page()
                     try:
                         set_zip(page, zip_code)
-                    except (ZipError, BlockedError) as exc:
-                        blocked = isinstance(exc, BlockedError)
-                        blocked_in_a_row += 1 if blocked else 0
-                        _save_debug(page, debug_dir, f"zip_{zip_code}")
+                        current_zip = zip_code
+                    except BlockedError as exc:
+                        log.error("ZIP %s: %s; waiting %ds", zip_code, exc, BLOCK_BACKOFF_SECONDS)
+                        snapshots.save(page, f"zip_{zip_code}_blocked")
+                        first_blocked_index = index if first_blocked_index is None else first_blocked_index
+                        blocked_in_a_row += 1
+                        current_zip = None
+                        time.sleep(BLOCK_BACKOFF_SECONDS)
+                        continue
+                    except ZipError as exc:
                         log.error("ZIP %s: %s", zip_code, exc)
-                        rows += [_failure_row(p, zip_code, BLOCKED if blocked else ZIP_NOT_SET, str(exc)) for p in products]
+                        snapshots.save(page, f"zip_{zip_code}")
+                        block_end = job.end_of_zip_block(index)
+                        for i in range(index, block_end):
+                            on_row(failure_row(job.item(i)[1], zip_code, ZIP_NOT_SET, str(exc)))
+                        done += block_end - index
+                        index = block_end
+                        current_zip = None
+                        if on_progress:
+                            on_progress(index)
                         continue
 
-                    for product in products:
-                        if blocked_in_a_row >= MAX_BLOCKED_IN_A_ROW:
-                            rows.append(_failure_row(product, zip_code, SKIPPED, "stopped after repeated blocks"))
-                            continue
-                        row = None
-                        for attempt in range(1, 3):
-                            try:
-                                row = check_product(page, product, zip_code)
-                                if row["result"] == ZIP_NOT_SET and attempt == 1:
-                                    log.warning("%s: site lost the ZIP, setting it again", product.raw)
-                                    set_zip(page, zip_code)
-                                    continue
-                                blocked_in_a_row = 0
-                                break
-                            except BlockedError as exc:
-                                blocked_in_a_row += 1
-                                row = _failure_row(product, zip_code, BLOCKED, str(exc))
-                                break
-                            except Exception as exc:
-                                row = _failure_row(product, zip_code, ERROR, f"{type(exc).__name__}: {exc}"[:300])
-                                if attempt == 1:
-                                    log.warning("%s @ %s failed, retrying: %s", product.raw, zip_code, exc)
-                                    time.sleep(10)
-                        rows.append(row)
-                        log.info(
-                            "%-8s ZIP %s  %-14s %-32s -> %s days (%s)",
-                            row["result"], zip_code, row.get("sku", ""), row.get("delivery_message", "")[:32],
-                            row.get("total_delivery_days", "-"), row.get("delivery_date", ""),
-                        )
-                        if row["result"] not in (OK, OUT_OF_REGION, PRODUCT_NOT_FOUND):
-                            _save_debug(page, debug_dir, f"{zip_code}_{row.get('sku') or product.sku}_{row['result']}")
-                        time.sleep(delay)
-                finally:
-                    context.close()
+                row = check_with_retry(page, product, zip_code)
+                if row["result"] == BLOCKED:
+                    first_blocked_index = index if first_blocked_index is None else first_blocked_index
+                    blocked_in_a_row += 1
+                else:
+                    blocked_in_a_row, first_blocked_index = 0, None
+                on_row(row)
+                done += 1
+                log.info(
+                    "%-8s ZIP %s  %-14s %-34s -> %s days (%s)",
+                    row["result"], zip_code, row.get("sku", ""), str(row.get("delivery_message", ""))[:34],
+                    row.get("total_delivery_days", "-"), row.get("delivery_date", ""),
+                )
+                if row["result"] not in NO_SNAPSHOT_RESULTS:
+                    snapshots.save(page, f"{zip_code}_{row.get('sku') or product.sku}_{row['result']}")
+                index += 1
+                if on_progress:
+                    on_progress(index)
+                if row["result"] == BLOCKED:
+                    time.sleep(BLOCK_BACKOFF_SECONDS)
+                elif index < job.total:
+                    time.sleep(delay)
         finally:
+            if context:
+                context.close()
             browser.close()
-    return rows
+    if on_progress:
+        on_progress(index)  # records a rewind after repeated blocks
+    return RunOutcome(index, done, stop_reason)
 
 
 # --------------------------------------------------------------------------- main
 
 
-def summary_markdown(rows: list[dict]) -> str:
-    lines = [
-        "## Ashley delivery ETA",
+def summary_markdown(rows: list[dict], job: Job, start: int, outcome: RunOutcome, progress: Progress | None) -> str:
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r["result"]] = counts.get(r["result"], 0) + 1
+    lines = ["## Ashley delivery ETA", ""]
+    if progress:
+        pct = 100 * outcome.next_index / job.total
+        lines.append(
+            f"**Pass {progress.data['pass']}**: {outcome.next_index:,} of {job.total:,} checks done ({pct:.1f}%) "
+            f"· {len(job.products):,} products × {len(job.zips):,} ZIP codes"
+        )
+    lines.append(f"This run: {outcome.checks_done:,} checks (from #{start + 1:,}).")
+    if outcome.stop_reason:
+        follow = "The next run continues from here." if progress else "The rest were not checked."
+        lines.append(f"Stopped early: **{outcome.stop_reason}**. {follow}")
+    elif progress:
+        lines.append("Pass complete. The next run starts a new pass.")
+    lines += ["", "| Result | Count |", "|---|---|"] + [f"| {k} | {v:,} |" for k, v in sorted(counts.items())]
+    shown = rows[:200]
+    lines += [
+        "",
+        f"First {len(shown)} of {len(rows):,} rows (all rows are in the CSV):" if len(rows) > len(shown) else "",
         "",
         "| ZIP | SKU | Product | Result | Message | Total days | Delivery date |",
         "|---|---|---|---|---|---|---|",
     ]
-    for r in rows:
+    for r in shown:
         lines.append("| " + " | ".join(md_cell(r.get(k)) for k in (
             "zip_code", "sku", "product_name", "result", "delivery_message", "total_delivery_days", "delivery_date",
         )) + " |")
@@ -561,16 +785,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--zips", default="", help="comma-separated US ZIP codes (overrides the file)")
     parser.add_argument("--products-file", default="input/products.csv", type=Path)
     parser.add_argument("--zips-file", default="input/zipcodes.csv", type=Path)
-    parser.add_argument("--history", default="data/delivery/delivery_eta_history.csv", type=Path,
-                        help="every run's rows are appended here")
+    parser.add_argument("--history-dir", default="data/delivery/history", type=Path,
+                        help="every row is appended to <dir>/<date>.csv")
     parser.add_argument("--latest", default="data/delivery/latest_run.csv", type=Path,
                         help="this run's rows only (overwritten)")
-    parser.add_argument("--delay", type=float, default=4.0, help="seconds to wait between product pages")
+    parser.add_argument("--progress-file", default="data/delivery/progress.json", type=Path)
+    parser.add_argument("--delay", type=float, default=3.0, help="seconds to wait between product pages")
+    parser.add_argument("--time-budget-minutes", type=float, default=0,
+                        help="stop starting new checks after this long (0 = no limit)")
     parser.add_argument("--debug-dir", default="debug", type=Path, help="screenshots of failed checks")
     parser.add_argument("--headful", action="store_true", help="show the browser window (local debugging)")
     args = parser.parse_args(argv)
     setup_logging()
 
+    adhoc = bool(args.products.strip() or args.zips.strip())
     raw_products = split_list(args.products) or read_list_file(args.products_file, ("product", "products", "url", "sku"))
     raw_zips = split_list(args.zips) or read_list_file(args.zips_file, ("zip", "zip_code", "zipcode", "pincode"))
     products: list[ProductRef] = []
@@ -585,22 +813,52 @@ def main(argv: list[str] | None = None) -> int:
             zips.append(normalize_zip(item))
         except ValueError as exc:
             log.error("Skipping ZIP: %s", exc)
-    zips = dedupe(zips)
+    products, zips = dedupe(products), dedupe(zips)
     if not products or not zips:
         log.error("Need at least one product and one ZIP code (got %d and %d).", len(products), len(zips))
         return 2
 
-    log.info("Checking %d product(s) x %d ZIP code(s) = %d page loads", len(products), len(zips), len(products) * len(zips))
-    rows = run(products, zips, delay=args.delay, headful=args.headful, debug_dir=args.debug_dir)
+    job = Job(tuple(products), tuple(zips))
+    progress = None if adhoc else Progress.load(args.progress_file, job)
+    start = progress.next_index if progress else 0
+    if progress:
+        log.info("Pass %s: %d products x %d ZIPs = %d checks; starting at #%d",
+                 progress.data["pass"], len(products), len(zips), job.total, start + 1)
+    else:
+        log.info("One-off run: %d products x %d ZIPs = %d checks", len(products), len(zips), job.total)
 
-    write_csv(args.latest, FIELDS, rows)
-    write_csv(args.history, FIELDS, rows, append=True)
-    append_job_summary(summary_markdown(rows))
+    rows: list[dict] = []
+    latest = CsvAppender(args.latest, FIELDS, overwrite=True)
+    history = DailyHistory(args.history_dir)
 
+    def on_row(row: dict) -> None:
+        rows.append(row)
+        latest.write(row)
+        history.write(row)
+
+    try:
+        outcome = run(
+            job, start,
+            on_row=on_row,
+            on_progress=progress.advance if progress else None,
+            delay=args.delay,
+            headful=args.headful,
+            debug_dir=args.debug_dir,
+            time_budget_minutes=args.time_budget_minutes,
+        )
+    finally:
+        latest.close()
+        history.close()
+
+    append_job_summary(summary_markdown(rows, job, start, outcome, progress))
     counts: dict[str, int] = {}
     for r in rows:
         counts[r["result"]] = counts.get(r["result"], 0) + 1
-    log.info("Done: %s. Wrote %s and appended to %s", counts, args.latest, args.history)
+    log.info("Done: %s. %s", counts, outcome.stop_reason or "all checks finished")
+    if outcome.stop_reason.startswith("site blocked"):
+        return 1
+    if outcome.stop_reason and not progress:
+        return 1  # a one-off run that didn't finish
     return 1 if any(r["result"] in FAILED_RESULTS for r in rows) else 0
 
 

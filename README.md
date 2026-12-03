@@ -5,7 +5,7 @@ Two GitHub Actions workflows:
 | Workflow | What it does | Output |
 |---|---|---|
 | **1 - Scrape Ashley stores** | Collects every store listed on [stores.ashleyfurniture.com](https://stores.ashleyfurniture.com/locations/) (about 880: US, outlets and international) | `data/stores/ashley_stores.csv` |
-| **2 - Ashley delivery ETA** | For each product (URL or SKU) × each US ZIP code: sets the ZIP on ashleyfurniture.com, opens the product, and records the delivery estimate | `data/delivery/latest_run.csv` (this run), `data/delivery/delivery_eta_history.csv` (all runs) |
+| **2 - Ashley delivery ETA** | For each product (URL or SKU) × each US ZIP code: sets the ZIP on ashleyfurniture.com, opens the product, and records the delivery estimate | `data/delivery/latest_run.csv` (this run), `data/delivery/history/<date>.csv` (every check, one file per day) |
 
 Both run on GitHub's servers. Your computer is not involved, and the CSVs are committed back into the repo after each run.
 
@@ -51,23 +51,53 @@ Option 1, quick one-off run:
 1. **Actions → 2 - Ashley delivery ETA → Run workflow**.
 2. Fill in the two boxes, comma-separated, for example:
    - Products: `B794B3, https://www.ashleyfurniture.com/p/amesley_sofa/3200538.html`
-   - ZIP codes: `75201, 30301, 10001`
+   - ZIP codes: `75201, 30318, 10001`
 3. Click **Run workflow**.
 
 Option 2, a saved list (also used by the daily schedule):
 1. Edit `input/products.csv` with one product URL **or** SKU per line.
-2. Edit `input/zipcodes.csv` with one 5-digit US ZIP per line.
+2. Edit `input/zipcodes.csv` with one 5-digit US ZIP per line. Use residential ZIPs: PO-box-only ZIPs such as 30301 return `OUT_OF_REGION`, because nothing can be delivered there.
 3. Commit and push, then **Run workflow** with both boxes empty.
 
-Every product is checked at every ZIP, so 10 products × 5 ZIPs = 50 page loads, roughly 10 minutes.
+Every product is checked at every ZIP: about **5–6 seconds per check**, plus about 11 seconds per ZIP to enter it. 10 products × 5 ZIPs = 50 checks ≈ 5 minutes. For big lists, see [Large lists (batch mode)](#large-lists-batch-mode).
 
 Results:
-- **Summary** tab of the run: a table of every check.
+- **Summary** tab of the run: result counts and a table of the first 200 checks.
 - `data/delivery/latest_run.csv`: this run only.
-- `data/delivery/delivery_eta_history.csv`: every run appended, so you can track ETAs over time.
-- **Artifacts → delivery-eta-N**: this run's CSV plus screenshots of any check that failed.
+- `data/delivery/history/2026-12-03.csv` etc.: every check, one file per day, so you can track ETAs over time.
+- `data/delivery/progress.json`: how far the current pass over the input files has got.
+- **Artifacts → delivery-eta-N**: this run's CSV plus screenshots of up to 30 problem pages.
+
+Rows are saved as each check finishes, and the results are committed even if the job fails or times out.
 
 The daily schedule (14:00 UTC) uses the input files. Change or delete the `schedule:` block in `.github/workflows/delivery-eta.yml` to suit.
+
+---
+
+## Large lists (batch mode)
+
+A GitHub job can run for at most 6 hours, so each run works for **5.5 hours** (`TIME_BUDGET_MINUTES` in the workflow), then saves and stops. `data/delivery/progress.json` records where it stopped, and the **next run continues from there**. Once every product × ZIP pair is done, the pass is complete and the following run starts a new pass. If you change the input files, a new pass starts from the beginning. One-off runs with the boxes filled in don't use or change the progress.
+
+For lists that need several runs per pass, change the schedule in `.github/workflows/delivery-eta.yml` to every 6 hours: `cron: "0 */6 * * *"`.
+
+### How long it takes
+One run of 5.5 hours does about **3,500–4,000 checks**. Running every 6 hours gives about **15,000 checks per day**.
+
+| Products × ZIPs | Checks | Runs needed (5.5 h each) | Time per pass (every-6-hour schedule) | GitHub minutes per pass |
+|---|---|---|---|---|
+| 100 × 10 | 1,000 | 1 | ~1.5 hours | ~90 |
+| 1,000 × 10 | 10,000 | 3 | ~1 day | ~1,000 |
+| 1,000 × 50 | 50,000 | 13 | ~3.5 days | ~4,600 |
+| 1,000 × 750 | 750,000 | ~190 | **~7 weeks** | ~70,000 |
+
+Included GitHub Actions minutes per month: **2,000** for a private repo on the Free plan (3,000 on Pro/Team). Public repos don't use minutes on standard runners, but then your product list and results are public.
+
+### Making big lists practical
+- **Cut the ZIP list.** The estimate depends on the delivery region, not the exact ZIP. For example, 30303 and 30318 in Atlanta give identical results. Check a sample of products (e.g. 20) at all your ZIPs once, group ZIPs that returned identical results, and keep one ZIP per group.
+- **Check less often.** Delivery estimates move slowly. A weekly pass of the full catalogue plus a daily run of a short priority list is usually enough.
+- **Don't run many jobs in parallel to go faster.** That multiplies the load on Ashley's site, and getting blocked is the quickest way to stop collecting anything.
+
+At large scale, the daily history files add several MB to the repo per day. If the repo grows too big, keep results as run artifacts or in a database instead.
 
 ---
 
@@ -95,9 +125,10 @@ The daily schedule (14:00 UTC) uses the input files. Change or delete the `sched
 | result | See the table below |
 | stock_status, delivery_method | As reported by the site (e.g. `LIMITED_STOCK`, `HD` = home delivery) |
 | delivery_label | e.g. "White Glove or Doorstep Delivery" |
-| delivery_message | The site's exact text, e.g. "Delivers within 1 to 2 weeks" |
+| delivery_method | `HD` = home delivery (white glove/doorstep), `DS` = ground shipping (parcel) |
+| delivery_message | The text the shopper sees, e.g. "Delivers within 1 to 2 weeks", "Delivers in 2 to 3 weeks", "Get It By December 7, 2026" |
 | min_delivery_days | Lower bound in days, when the site gives a range (7 for "1 to 2 weeks") |
-| **total_delivery_days** | Upper bound in calendar days from the scrape date (14 for "1 to 2 weeks", 7 for "within 7 days") |
+| **total_delivery_days** | Upper bound in calendar days from the scrape date (14 for "1 to 2 weeks", 7 for "within 7 days", 4 for "Get It By December 7" scraped on Dec 3) |
 | earliest_delivery_date | scrape date + min_delivery_days |
 | **delivery_date** | **Latest promised delivery date** = scrape date + total_delivery_days (or the date itself if the site shows one) |
 | site_estimated_date, site_best_date | Raw date fields from the site's data, kept for reference. These look like stock-availability dates rather than the date the customer sees, so they are not used for the calculation. |
@@ -114,9 +145,9 @@ The daily schedule (14:00 UTC) uses the input files. Change or delete the `sched
 | NO_DELIVERY_INFO | Page loaded but showed no delivery estimate |
 | ZIP_NOT_SET | The site didn't accept the ZIP |
 | BLOCKED | The site refused the request (HTTP 403/406/429) |
-| ERROR / SKIPPED | Timeout or crash / not attempted after repeated blocks |
+| ERROR | Timeout or crash, after one retry |
 
-The job is marked failed (red) if any check is `ZIP_NOT_SET`, `BLOCKED`, `ERROR` or `SKIPPED`, and GitHub emails you. Results collected before the failure are still saved.
+After 3 blocked responses in a row the run stops, and those checks are retried on the next run. The job is marked failed (red) if any check is `ZIP_NOT_SET`, `BLOCKED` or `ERROR`, and GitHub emails you. Results collected before the failure are still saved.
 
 ---
 
@@ -126,8 +157,8 @@ Running on GitHub Actions keeps your own IP address out of it: every request com
 
 - uses a **real Chrome browser** (Playwright) for ashleyfurniture.com, doing what a shopper does: click "Delivering to", type the ZIP, open the product;
 - uses plain HTTP with an honest User-Agent for the store directory, reading only what its `robots.txt` allows (sitemaps and store pages, not the disallowed `/umbraco/` search endpoint);
-- goes slowly (4 s between product pages, 3 parallel requests for store pages) and retries politely;
-- **stops after 3 blocked responses in a row** instead of hammering, and saves screenshots so you can see what happened.
+- goes slowly (one browser, 3 s between product pages, no images or fonts downloaded; 3 parallel requests for store pages) and retries politely;
+- **stops after 3 blocked responses in a row** instead of hammering, waits a minute after each block, and saves screenshots so you can see what happened.
 
 It deliberately does **not** rotate proxies, spoof browser fingerprints or use "stealth" plugins. If you start seeing `BLOCKED`:
 1. run less often and check fewer product × ZIP combinations;
@@ -160,7 +191,10 @@ scraper/jsliteral.py                  reads the data object embedded in product 
 scraper/common.py                     CSV / time / summary helpers
 input/products.csv, input/zipcodes.csv  default inputs
 tests/test_parsers.py                 offline tests (run before every workflow)
-data/                                 results (written by the workflows)
+data/stores/ashley_stores.csv         store list (written by workflow 1)
+data/delivery/latest_run.csv          last delivery run (written by workflow 2)
+data/delivery/history/<date>.csv      every delivery check, one file per day
+data/delivery/progress.json           batch-mode position in the current pass
 ```
 
 ## When the site changes
